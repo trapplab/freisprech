@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
 ### Changed
 
 - Foundry Local 2.5.0 stable release instead of a nightly build.
@@ -71,7 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tray icon and settings window with language and microphone.
 - Linux (Wayland, via the XDG portals) and Windows single-file binaries.
 
-[Unreleased]: https://github.com/trapplab/freisprech/compare/0.3.2...HEAD
+[Unreleased]: https://github.com/trapplab/freisprech/compare/0.4.0...HEAD
+[0.4.0]: https://github.com/trapplab/freisprech/compare/0.3.2...0.4.0
 [0.3.2]: https://github.com/trapplab/freisprech/compare/0.3.1...0.3.2
 [0.3.1]: https://github.com/trapplab/freisprech/compare/0.3.0...0.3.1
 [0.3.0]: https://github.com/trapplab/freisprech/compare/0.2.0...0.3.0
