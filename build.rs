@@ -19,7 +19,7 @@ fn bundle_native() {
 
     let ext = if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" { "dll" } else { "so" };
     let mut libs: Vec<PathBuf> = fs::read_dir(&native)
-        .expect("native/ missing – run scripts/fetch-native-nightly.sh first")
+        .expect("native/ missing – run scripts/fetch-native.sh first")
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|e| e == ext))
         .collect();

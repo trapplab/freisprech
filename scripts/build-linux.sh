@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE=docker.io/library/rust:1-bookworm
 ENGINE=$(command -v podman || command -v docker) || { echo "podman or docker is missing" >&2; exit 1; }
 
-[ -d "$ROOT/native" ] || "$ROOT/scripts/fetch-native-nightly.sh"
+[ -d "$ROOT/native" ] || "$ROOT/scripts/fetch-native.sh"
 
 # Crates come from the host's cargo cache, so the container build needs no crates.io.
 (cd "$ROOT" && cargo fetch --locked)

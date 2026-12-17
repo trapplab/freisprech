@@ -32,7 +32,7 @@ Only when asked:
 - Everything in English: code, comments, UI, log and error messages, docs
 - Don't run `cargo fmt` over the whole repo unasked; it isn't fully formatted yet
 - No new dependencies without asking
-- Keep versions in `scripts/fetch-native-nightly.sh` and `.ps1` in sync
+- Keep versions in `scripts/fetch-native.sh` and `.ps1` in sync
 
 ## Git
 

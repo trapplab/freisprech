@@ -47,7 +47,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: ./scripts/fetch-native-nightly.ps1
+      - run: ./scripts/fetch-native.ps1
       - run: cargo build --release --locked --features bundle-native
       - run: |
           New-Item -ItemType Directory -Force dist | Out-Null

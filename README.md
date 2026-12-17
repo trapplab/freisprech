@@ -66,7 +66,7 @@ The Linux binary needs glibc ≥ 2.35. Debian's GNOME has no tray by default.
 ## Development
 
 ```bash
-scripts/fetch-native-nightly.sh     # native Foundry engine into native/ (Windows: .ps1)
+scripts/fetch-native.sh     # native Foundry engine into native/ (Windows: .ps1)
 cargo run --release                 # development, uses native/ in the project
 scripts/build-linux.sh              # release: single file in dist/, built in a Debian 12 container
 cargo build --release --features bundle-native   # release for Windows, run on Windows
@@ -90,5 +90,4 @@ The workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) th
 
 ## Notes
 
-- **Nightly runtime:** Foundry Local 2.0.1 ignores the language setting when streaming ([Foundry-Local#1064](https://github.com/microsoft/Foundry-Local/issues/1064)). The project therefore uses a nightly build for now. Switch back once a release contains the fix.
 - **Linux:** On Wayland the shortcut and typing go through the XDG portals (GlobalShortcuts, RemoteDesktop + libei), on X11 through a key grab and the XTEST extension. Only one instance runs at a time: starting a second one opens the settings of the first.
