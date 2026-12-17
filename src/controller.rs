@@ -139,8 +139,9 @@ async fn run(
         shortcut: hotkey.has_shortcut(),
     };
 
-    let wanted = config.borrow_and_update().engine;
-    let mut engine = load_engine(wanted, &status, &ready).await;
+    // The model last loaded or tried; a settings change reloads only if it differs.
+    let mut attempted = config.borrow_and_update().engine;
+    let mut engine = load_engine(attempted, &status, &ready).await;
     let mut settings_open = true;
 
     loop {
@@ -150,6 +151,7 @@ async fn run(
                     let settings = config.borrow().clone();
                     // Retries a failed load, or catches up with a change made meanwhile.
                     if engine.as_ref().map(AsrEngine::model) != Some(settings.engine) {
+                        attempted = settings.engine;
                         drop(engine.take());
                         engine = load_engine(settings.engine, &status, &ready).await;
                     }
@@ -176,7 +178,8 @@ async fn run(
                     continue;
                 }
                 let wanted = config.borrow_and_update().engine;
-                if engine.as_ref().map(AsrEngine::model) != Some(wanted) {
+                if wanted != attempted {
+                    attempted = wanted;
                     // Free the old model's memory before loading the new one.
                     drop(engine.take());
                     engine = load_engine(wanted, &status, &ready).await;

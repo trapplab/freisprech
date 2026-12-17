@@ -8,9 +8,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE=docker.io/library/rust:1-bookworm
 ENGINE=$(command -v podman || command -v docker) || { echo "podman or docker is missing" >&2; exit 1; }
 
-[ -d "$ROOT/native" ] || "$ROOT/scripts/fetch-native.sh"
+[ -d "$ROOT/native/sherpa" ] || "$ROOT/scripts/fetch-native.sh"
 
-# Crates come from the host's cargo cache, so the container build needs no crates.io.
+# Crates come from the host's cargo cache, so the container build needs no crates.io;
+# sherpa-onnx's static libraries come from the checked archive in native/sherpa/.
 (cd "$ROOT" && cargo fetch --locked)
 
 # Separate target dir, so host builds (newer glibc) and container builds don't mix.
@@ -19,6 +20,7 @@ ENGINE=$(command -v podman || command -v docker) || { echo "podman or docker is 
   -v "$ROOT":/src -w /src \
   -v "${CARGO_HOME:-$HOME/.cargo}/registry":/usr/local/cargo/registry \
   -e CARGO_TARGET_DIR=/src/target/bookworm \
+  -e SHERPA_ONNX_ARCHIVE_DIR=/src/native/sherpa \
   "$IMAGE" bash -euc '
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev >/dev/null

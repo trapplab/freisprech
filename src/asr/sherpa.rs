@@ -15,6 +15,7 @@ use sherpa_onnx::{
     OnlineRecognizerConfig, OnlineStream, OnlineTransducerModelConfig, SileroVadModelConfig,
     VadModelConfig, VoiceActivityDetector,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::{DownloadProgress, SAMPLE_RATE};
@@ -24,7 +25,21 @@ pub struct Spec {
     /// Directory below `~/.freisprech/sherpa/`; a new model version gets a new one.
     dir: &'static str,
     kind: Kind,
-    files: &'static [ModelFile],
+    encoder: ModelFile,
+    decoder: ModelFile,
+    joiner: ModelFile,
+    tokens: ModelFile,
+}
+
+impl Spec {
+    /// Every file the model needs, including the VAD for offline models.
+    fn files(&self) -> Vec<&ModelFile> {
+        let mut files = vec![&self.encoder, &self.decoder, &self.joiner, &self.tokens];
+        if let Kind::Offline = self.kind {
+            files.push(&SILERO_VAD);
+        }
+        files
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -35,78 +50,83 @@ enum Kind {
     Streaming,
 }
 
-/// A file of a model, downloaded once into the model directory.
+/// A file of a model, downloaded once into the model directory and kept only if its
+/// SHA-256 matches.
 struct ModelFile {
     name: &'static str,
     url: &'static str,
-    /// Expected size in bytes; a file of another size is downloaded again.
     size: u64,
+    sha256: &'static str,
 }
 
 const SILERO_VAD: ModelFile = ModelFile {
     name: "silero_vad.onnx",
     url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
     size: 643_854,
+    sha256: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
 };
 
 /// Moondream's Parakeet Ultra (CC-BY-4.0) in the int8 ONNX conversion of Marmalade STT,
-/// plus Silero VAD (MIT) in the sherpa-onnx export. Sizes as listed in Marmalade STT's
-/// NOTICE.md.
+/// plus Silero VAD (MIT) in the sherpa-onnx export. Sizes and hashes as listed in
+/// Marmalade STT's NOTICE.md.
 pub const PARAKEET_ULTRA: &Spec = &Spec {
     dir: "parakeet-ultra-v1",
     kind: Kind::Offline,
-    files: &[
-        ModelFile {
-            name: "encoder.int8.onnx",
-            url: "https://github.com/maxwhipw/marmalade-stt-engines/releases/download/v1/parakeet-ultra-encoder.int8.onnx",
-            size: 652_282_526,
-        },
-        ModelFile {
-            name: "decoder.int8.onnx",
-            url: "https://github.com/maxwhipw/marmalade-stt-engines/releases/download/v1/parakeet-ultra-decoder.int8.onnx",
-            size: 11_845_274,
-        },
-        ModelFile {
-            name: "joiner.int8.onnx",
-            url: "https://github.com/maxwhipw/marmalade-stt-engines/releases/download/v1/parakeet-ultra-joiner.int8.onnx",
-            size: 6_355_277,
-        },
-        ModelFile {
-            name: "tokens.txt",
-            url: "https://github.com/maxwhipw/marmalade-stt-engines/releases/download/v1/parakeet-ultra-tokens.txt",
-            size: 93_939,
-        },
-        SILERO_VAD,
-    ],
+    encoder: ModelFile {
+        name: "encoder.int8.onnx",
+        url: "https://github.com/maxwhipw/marmalade-stt-engines/releases/download/v1/parakeet-ultra-encoder.int8.onnx",
+        size: 652_282_526,
+        sha256: "7ef3ca4ffb49d60d4faa757b2930c8cec9927e73c24f6155d5b23a00229a7ed6",
+    },
+    decoder: ModelFile {
+        name: "decoder.int8.onnx",
+        url: "https://github.com/maxwhipw/marmalade-stt-engines/releases/download/v1/parakeet-ultra-decoder.int8.onnx",
+        size: 11_845_274,
+        sha256: "1fab98fe6c12aded87d2da66272cc9e148d0a0044ce3850a12fe56302ec4a922",
+    },
+    joiner: ModelFile {
+        name: "joiner.int8.onnx",
+        url: "https://github.com/maxwhipw/marmalade-stt-engines/releases/download/v1/parakeet-ultra-joiner.int8.onnx",
+        size: 6_355_277,
+        sha256: "8ba94c6919c17a6bd27368fb89533628a72ffc81d4acedebf3cdcb2cae331dbb",
+    },
+    tokens: ModelFile {
+        name: "tokens.txt",
+        url: "https://github.com/maxwhipw/marmalade-stt-engines/releases/download/v1/parakeet-ultra-tokens.txt",
+        size: 93_939,
+        sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+    },
 };
 
 /// NVIDIA's Nemotron 3.5 ASR streaming 0.6B (OpenMDW-1.1), k2-fsa's int8 export with a
-/// 1120 ms chunk, pinned to a Hugging Face commit.
+/// 1120 ms chunk, pinned to a Hugging Face commit. Hashes as in Marmalade STT's NOTICE.md.
 pub const NEMOTRON: &Spec = &Spec {
     dir: "nemotron-3.5-streaming-1120ms-v1",
     kind: Kind::Streaming,
-    files: &[
-        ModelFile {
-            name: "encoder.int8.onnx",
-            url: "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11/resolve/cba1c96ca5ef0e8393b50584ae153a79145dc492/encoder.int8.onnx",
-            size: 657_601_521,
-        },
-        ModelFile {
-            name: "decoder.int8.onnx",
-            url: "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11/resolve/cba1c96ca5ef0e8393b50584ae153a79145dc492/decoder.int8.onnx",
-            size: 14_978_075,
-        },
-        ModelFile {
-            name: "joiner.int8.onnx",
-            url: "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11/resolve/cba1c96ca5ef0e8393b50584ae153a79145dc492/joiner.int8.onnx",
-            size: 9_504_438,
-        },
-        ModelFile {
-            name: "tokens.txt",
-            url: "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11/resolve/cba1c96ca5ef0e8393b50584ae153a79145dc492/tokens.txt",
-            size: 131_440,
-        },
-    ],
+    encoder: ModelFile {
+        name: "encoder.int8.onnx",
+        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11/resolve/cba1c96ca5ef0e8393b50584ae153a79145dc492/encoder.int8.onnx",
+        size: 657_601_521,
+        sha256: "2fff2166acaa535bd969fb223c1f0783d71029f143cb298bc54c2afe85abf772",
+    },
+    decoder: ModelFile {
+        name: "decoder.int8.onnx",
+        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11/resolve/cba1c96ca5ef0e8393b50584ae153a79145dc492/decoder.int8.onnx",
+        size: 14_978_075,
+        sha256: "19f9c98fc6d0a2c33a65a43b36fdb2e914c26c0aa9764be3aebc502a1e982fb0",
+    },
+    joiner: ModelFile {
+        name: "joiner.int8.onnx",
+        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11/resolve/cba1c96ca5ef0e8393b50584ae153a79145dc492/joiner.int8.onnx",
+        size: 9_504_438,
+        sha256: "4101c7c679a0bc30483794b27a059e34e79232aa2068d78d51231a22c8b0d7ce",
+    },
+    tokens: ModelFile {
+        name: "tokens.txt",
+        url: "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11/resolve/cba1c96ca5ef0e8393b50584ae153a79145dc492/tokens.txt",
+        size: 131_440,
+        sha256: "729cc103155bafa785f9cd45746cd41cabe97eab7182fc04d594129587958f8a",
+    },
 };
 
 /// Samples per VAD step; Silero VAD at 16 kHz expects 512.
@@ -138,18 +158,18 @@ impl Engine {
             .join(".freisprech")
             .join("sherpa")
             .join(spec.dir);
-        download_missing(&dir, spec.files, on_progress).await?;
+        download_missing(&dir, &spec.files(), on_progress).await?;
 
         let path = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
         match spec.kind {
             Kind::Offline => {
                 let mut config = OfflineRecognizerConfig::default();
                 config.model_config.transducer = OfflineTransducerModelConfig {
-                    encoder: path("encoder.int8.onnx"),
-                    decoder: path("decoder.int8.onnx"),
-                    joiner: path("joiner.int8.onnx"),
+                    encoder: path(spec.encoder.name),
+                    decoder: path(spec.decoder.name),
+                    joiner: path(spec.joiner.name),
                 };
-                config.model_config.tokens = path("tokens.txt");
+                config.model_config.tokens = path(spec.tokens.name);
                 config.model_config.model_type = Some("nemo_transducer".into());
                 config.model_config.num_threads = num_threads();
                 config.decoding_method = Some("greedy_search".into());
@@ -178,11 +198,11 @@ impl Engine {
             Kind::Streaming => {
                 let mut config = OnlineRecognizerConfig::default();
                 config.model_config.transducer = OnlineTransducerModelConfig {
-                    encoder: path("encoder.int8.onnx"),
-                    decoder: path("decoder.int8.onnx"),
-                    joiner: path("joiner.int8.onnx"),
+                    encoder: path(spec.encoder.name),
+                    decoder: path(spec.decoder.name),
+                    joiner: path(spec.joiner.name),
                 };
-                config.model_config.tokens = path("tokens.txt");
+                config.model_config.tokens = path(spec.tokens.name);
                 config.model_config.num_threads = num_threads();
                 config.decoding_method = Some("greedy_search".into());
                 // One stream per dictation, no resets: text only ever grows.
@@ -427,71 +447,146 @@ fn strip_language_tags(text: &str) -> String {
     out
 }
 
-/// Downloads every file that is missing or has the wrong size, reporting progress in
-/// percent of all bytes still to download.
+/// Lists the files whose SHA-256 was checked, as `<sha256>  <name>` lines, so the hashes
+/// are computed once and not on every start.
+const VERIFIED: &str = "verified.sha256";
+/// Longest wait for the next piece of a download before giving up.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Downloads every file that is missing or doesn't match its SHA-256, reporting progress
+/// in percent of all bytes still to download.
 async fn download_missing(
     dir: &Path,
-    files: &[ModelFile],
+    files: &[&ModelFile],
     mut on_progress: impl FnMut(f64),
 ) -> Result<()> {
-    let missing: Vec<&ModelFile> = files
-        .iter()
-        .filter(|file| fs::metadata(dir.join(file.name)).ok().map(|m| m.len()) != Some(file.size))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
+    let marker = dir.join(VERIFIED);
+    let verified = fs::read_to_string(&marker).unwrap_or_default();
+    let mut missing = Vec::new();
+    let mut changed = false;
+    for &file in files {
+        let path = dir.join(file.name);
+        if fs::metadata(&path).ok().map(|m| m.len()) == Some(file.size) {
+            if verified.lines().any(|line| line == verified_line(file)) {
+                continue;
+            }
+            // Complete, but not checked yet (e.g. from an earlier version).
+            changed = true;
+            if tokio::task::spawn_blocking(move || sha256_file(&path)).await?? == file.sha256 {
+                continue;
+            }
+            tracing::warn!(file = file.name, "Checksum mismatch, downloading again");
+        }
+        missing.push(file);
     }
+    if !missing.is_empty() {
+        download(dir, &missing, &mut on_progress).await?;
+        changed = true;
+    }
+    if changed {
+        let lines: String = files.iter().map(|f| verified_line(f) + "\n").collect();
+        fs::write(&marker, lines).with_context(|| format!("Cannot write {}", marker.display()))?;
+    }
+    Ok(())
+}
+
+fn verified_line(file: &ModelFile) -> String {
+    format!("{}  {}", file.sha256, file.name)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Downloads the files into `dir`, each via a `.part` file that is renamed only once its
+/// size and SHA-256 match.
+async fn download(dir: &Path, files: &[&ModelFile], on_progress: &mut impl FnMut(f64)) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
-    let total: u64 = missing.iter().map(|file| file.size).sum();
+    let total: u64 = files.iter().map(|file| file.size).sum();
     tracing::info!(dir = %dir.display(), bytes = total, "Downloading model …");
 
     let client = reqwest::Client::builder()
         .user_agent(concat!("freisprech/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(READ_TIMEOUT)
         .build()?;
     let mut progress = DownloadProgress::new();
-    let mut done = 0u64;
+    // Last reported value in tenths of a percent: the status goes to the UI and the tray,
+    // so it is sent only when it changes, not for every chunk.
+    let mut reported = None;
     let mut report = |done: u64| {
         let percent = done as f64 * 100.0 / total as f64;
+        let tenths = (percent * 10.0) as u32;
+        if reported.is_some_and(|r| tenths <= r) {
+            return;
+        }
+        reported = Some(tenths);
         progress.update(percent);
         on_progress(percent);
     };
-    for file in missing {
+    let mut done = 0u64;
+    for &file in files {
         let target = dir.join(file.name);
         let part: PathBuf = dir.join(format!("{}.part", file.name));
-        let mut response = client
-            .get(file.url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .with_context(|| format!("Failed to download {}", file.url))?;
-        let mut out = fs::File::create(&part)
-            .with_context(|| format!("Cannot create {}", part.display()))?;
-        let mut written = 0u64;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .with_context(|| format!("Failed to download {}", file.url))?
-        {
-            out.write_all(&chunk)?;
-            written += chunk.len() as u64;
-            report(done + written);
-        }
-        out.flush()?;
-        drop(out);
-        if written != file.size {
+        let result = download_file(&client, file, &part, |written| report(done + written)).await;
+        if let Err(err) = result {
             let _ = fs::remove_file(&part);
-            bail!(
-                "Download of {} incomplete: {written} of {} bytes",
-                file.name,
-                file.size
-            );
+            return Err(err);
         }
         fs::rename(&part, &target)?;
         done += file.size;
     }
     DownloadProgress::done();
     tracing::info!("Model downloaded");
+    Ok(())
+}
+
+async fn download_file(
+    client: &reqwest::Client,
+    file: &ModelFile,
+    part: &Path,
+    mut on_written: impl FnMut(u64),
+) -> Result<()> {
+    let failed = || format!("Failed to download {}", file.url);
+    let mut response = client
+        .get(file.url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(failed)?;
+    let mut out =
+        fs::File::create(part).with_context(|| format!("Cannot create {}", part.display()))?;
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    while let Some(chunk) = response.chunk().await.with_context(failed)? {
+        out.write_all(&chunk)?;
+        hasher.update(&chunk);
+        written += chunk.len() as u64;
+        on_written(written);
+    }
+    out.flush()?;
+    if written != file.size {
+        bail!("Download of {} incomplete: {written} of {} bytes", file.name, file.size);
+    }
+    let sha256 = hex(&hasher.finalize());
+    if sha256 != file.sha256 {
+        bail!("Download of {} has the wrong checksum: {sha256}", file.name);
+    }
     Ok(())
 }
 

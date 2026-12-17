@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::asr::Model;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -12,8 +15,10 @@ pub struct Config {
     pub language: String,
     /// Input device name; `None` = system default.
     pub microphone: Option<String>,
-    /// Speech model.
-    pub engine: crate::asr::Model,
+    /// Speech model. An unknown one (from a newer version) falls back to the default
+    /// without discarding the other settings.
+    #[serde(deserialize_with = "model_or_default")]
+    pub engine: Model,
 }
 
 impl Default for Config {
@@ -21,9 +26,21 @@ impl Default for Config {
         Self {
             language: crate::language::DETECT.into(),
             microphone: None,
-            engine: crate::asr::Model::default(),
+            engine: Model::default(),
         }
     }
+}
+
+fn model_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Model, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    Ok(
+        Model::deserialize(name.as_str().into_deserializer()).unwrap_or_else(
+            |err: serde::de::value::Error| {
+                tracing::warn!(name, %err, "Unknown speech model, using the default");
+                Model::default()
+            },
+        ),
+    )
 }
 
 impl Config {
@@ -54,5 +71,27 @@ impl Config {
         }
         std::fs::write(path, toml::to_string_pretty(self)?)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_model_keeps_the_other_settings() {
+        let config: Config = toml::from_str("language = \"de\"\nengine = \"future-model\"\n").unwrap();
+        assert_eq!(config.language, "de");
+        assert_eq!(config.engine, Model::default());
+    }
+
+    #[test]
+    fn model_round_trips() {
+        let config = Config {
+            engine: Model::ParakeetUltra,
+            ..Config::default()
+        };
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 }

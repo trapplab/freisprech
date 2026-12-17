@@ -1324,6 +1324,7 @@ dependencies = [
  "rustix 1.1.5",
  "serde",
  "serde_json",
+ "sha2",
  "sherpa-onnx",
  "tokio",
  "tokio-stream",

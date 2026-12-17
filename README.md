@@ -85,7 +85,7 @@ scripts/build-linux.sh              # release: single file in dist/, built in a 
 cargo build --release --features bundle-native   # release for Windows, run on Windows
 ```
 
-The first build downloads the prebuilt static sherpa-onnx libraries (about 25 MB) from its GitHub release.
+A development build downloads the prebuilt static sherpa-onnx libraries (about 25 MB) from its GitHub release. `fetch-native.sh`/`.ps1` also fetch them into `native/sherpa/` and check their SHA-256; the release builds use that copy (`SHERPA_ONNX_ARCHIVE_DIR`).
 
 On Fedora the build needs `alsa-lib-devel` and `libxkbcommon-devel`, and `build-linux.sh` additionally needs `podman`.
 
