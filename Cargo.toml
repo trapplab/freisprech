@@ -1,6 +1,6 @@
 [package]
 name = "freisprech"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Dictate into any app with local AI"
 repository = "https://github.com/trapplab/freisprech"
