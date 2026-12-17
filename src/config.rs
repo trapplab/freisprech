@@ -12,6 +12,8 @@ pub struct Config {
     pub language: String,
     /// Input device name; `None` = system default.
     pub microphone: Option<String>,
+    /// Speech model.
+    pub engine: crate::asr::Model,
 }
 
 impl Default for Config {
@@ -19,6 +21,7 @@ impl Default for Config {
         Self {
             language: crate::language::DETECT.into(),
             microphone: None,
+            engine: crate::asr::Model::default(),
         }
     }
 }

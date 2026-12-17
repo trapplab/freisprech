@@ -1,6 +1,5 @@
 //! Speech recognition via Foundry Local (streaming Nemotron ASR).
 
-use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -10,20 +9,19 @@ use foundry_local_sdk::{
 };
 use tokio_stream::StreamExt;
 
-pub const DEFAULT_MODEL: &str = "nemotron-3.5-asr-streaming-0.6b";
+use super::{DownloadProgress, SAMPLE_RATE};
 
-/// PCM format the streaming session expects.
-pub const SAMPLE_RATE: u32 = 16_000;
+pub const NEMOTRON: &str = "nemotron-3.5-asr-streaming-0.6b";
 
 const APP_NAME: &str = "freisprech";
 
-/// A loaded ASR model. Load once at startup, then start one [`Dictation`] per recording.
-pub struct AsrEngine {
+/// A loaded Foundry Local model.
+pub struct Engine {
     _manager: Arc<FoundryLocalManager>,
     model: Arc<Model>,
 }
 
-impl AsrEngine {
+impl Engine {
     /// Downloads the model on first use (reporting progress in percent) and loads it.
     pub async fn load(alias: &str, on_progress: impl FnMut(f64) + Send + 'static) -> Result<Self> {
         let log_level = if tracing::enabled!(tracing::Level::DEBUG) {
@@ -47,7 +45,6 @@ impl AsrEngine {
         if !model.is_cached().await? {
             let mut on_progress = on_progress;
             let mut progress = DownloadProgress::new();
-            let terminal = progress.terminal;
             tracing::info!("Downloading model …");
             let result = model
                 .download(Some(move |p| {
@@ -55,9 +52,7 @@ impl AsrEngine {
                     on_progress(p);
                 }))
                 .await;
-            if terminal {
-                eprintln!();
-            }
+            DownloadProgress::done();
             result?;
             tracing::info!("Model downloaded");
         }
@@ -90,21 +85,18 @@ impl AsrEngine {
             _session: session,
             queue,
             stream,
-            text: String::new(),
         })
     }
 }
 
-/// One running transcription: push audio via [`AudioInput`], read text via [`Dictation::next`].
+/// One running streaming transcription.
 pub struct Dictation {
     _session: AudioSession,
     queue: ItemQueue,
     stream: ItemStream,
-    text: String,
 }
 
 impl Dictation {
-    /// Handle for the audio pump; can be moved to another task.
     pub fn input(&self) -> AudioInput {
         AudioInput(self.queue.clone())
     }
@@ -127,24 +119,12 @@ impl Dictation {
             if piece.is_empty() || is_language_tag(&piece) {
                 continue;
             }
-            self.text.push_str(&piece);
             return Some(Ok(piece));
         }
     }
 
-    /// Signals end of audio; [`next`](Self::next) then yields the remaining text and ends.
     pub fn end_audio(&self) {
         self.queue.mark_finished();
-    }
-
-    /// Signals end of audio, waits for the remaining text and returns the full transcript.
-    pub async fn finish(mut self) -> Result<String> {
-        self.end_audio();
-        while let Some(result) = self.next().await {
-            result?;
-        }
-        // Removed language tags leave double spaces behind.
-        Ok(self.text.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 }
 
@@ -154,46 +134,6 @@ fn is_language_tag(piece: &str) -> bool {
     t.len() > 2 && t.starts_with('<') && t.ends_with('>')
 }
 
-/// Download progress on the command line, like the Foundry Local samples. Without a
-/// terminal (started from the desktop), every 10 % goes to the log instead.
-struct DownloadProgress {
-    terminal: bool,
-    /// Last reported value: tenths of a percent on a terminal, else tens.
-    shown: Option<u32>,
-}
-
-impl DownloadProgress {
-    const BAR_WIDTH: usize = 30;
-
-    fn new() -> Self {
-        Self {
-            terminal: std::io::stderr().is_terminal(),
-            shown: None,
-        }
-    }
-
-    fn update(&mut self, percent: f64) {
-        let percent = percent.clamp(0.0, 100.0);
-        let step = if self.terminal { percent * 10.0 } else { percent / 10.0 } as u32;
-        if self.shown.is_some_and(|shown| step <= shown) {
-            return;
-        }
-        self.shown = Some(step);
-        if self.terminal {
-            let filled = (percent / 100.0 * Self::BAR_WIDTH as f64) as usize;
-            eprint!(
-                "\r  Model download [{}{}] {percent:5.1} %",
-                "#".repeat(filled),
-                "-".repeat(Self::BAR_WIDTH - filled)
-            );
-            let _ = std::io::stderr().flush();
-        } else {
-            tracing::info!("Model download: {} %", step * 10);
-        }
-    }
-}
-
-/// Write end of a [`Dictation`]: accepts 16 kHz mono PCM samples.
 #[derive(Clone)]
 pub struct AudioInput(ItemQueue);
 

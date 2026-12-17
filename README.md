@@ -2,7 +2,7 @@
 
 **Dictate into any app with local AI.**
 
-Local dictation assistant for Linux and Windows. **Ctrl+Alt+D** starts and stops dictation. Speech is recognized **offline** with [Foundry Local](https://github.com/microsoft/foundry-local) and NVIDIA Nemotron ASR, and typed into the focused text field while you are still speaking. The app runs in the background with a tray icon.
+Local dictation assistant for Linux and Windows. **Ctrl+Alt+D** starts and stops dictation. Speech is recognized **offline** with [Foundry Local](https://github.com/microsoft/foundry-local) and NVIDIA Nemotron ASR, and typed into the focused text field while you are still speaking. As an alternative, [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) runs Parakeet Ultra or Nemotron. The app runs in the background with a tray icon.
 
 ## Usage
 
@@ -16,7 +16,19 @@ Local dictation assistant for Linux and Windows. **Ctrl+Alt+D** starts and stops
 
 The language is detected from speech, so you can switch languages while dictating. In the settings you can fix it to one language or to the *System language* (Linux `LANG`, Windows regional format); a fixed language only recognizes that language.
 
-Settings (language, microphone) are available from the tray icon, and on Linux also by starting the program a second time or from the app menu. Quit via the tray menu, or without a tray via the button in the settings window.
+### Speech models
+
+In the settings, **Backend** and **Speech model** choose the model. It is downloaded on first use and loaded instead of the previous one.
+
+| Backend | Model | Typing | Download |
+|---|---|---|---|
+| Foundry Local | Nemotron 3.5 streaming (default) | live, while you speak | about 760 MB |
+| sherpa-onnx | Parakeet Ultra, 25 European languages | per phrase, after each pause | about 670 MB |
+| sherpa-onnx | Nemotron 3.5 streaming (1120 ms) | live, while you speak | about 680 MB |
+
+Parakeet Ultra detects the language itself and ignores the language setting. The two Nemotron entries are different exports of the same model, so each is downloaded separately.
+
+Settings (language, speech model, microphone) are available from the tray icon, and on Linux also by starting the program a second time or from the app menu. Quit via the tray menu, or without a tray via the button in the settings window.
 
 ### Install, autostart, uninstall
 
@@ -37,6 +49,7 @@ Everything goes into the user's home folder, no admin rights needed.
 | `--file <pcm>` | Test: transcribe a file (16 kHz, mono, s16le) |
 | `--record <pcm>` | Test: dictate until Enter, print the text and save the audio as the model received it, for `--file` |
 | `--language <code>` | With `--file` or `--record`: language instead of the setting, e.g. `en`, `de-DE`, `auto`, `system` |
+| `--engine <model>` | With `--file` or `--record`: speech model instead of the setting: `nemotron`, `parakeet-ultra`, `sherpa-nemotron` |
 | `--type-text <text>` | Test: type text without speech recognition |
 
 ## System requirements
@@ -61,7 +74,7 @@ The Linux binary needs glibc ≥ 2.35. Debian's GNOME has no tray by default.
 | Settings | `~/.config/freisprech/config.toml` | `%APPDATA%\freisprech\` |
 | Logs | `~/.local/share/freisprech/logs/` | `%LOCALAPPDATA%\freisprech\logs\` |
 | Native libraries (unpacked by the app) | `~/.local/share/freisprech/native/` | `%LOCALAPPDATA%\freisprech\native\` |
-| Model cache | `~/.freisprech/` | `%USERPROFILE%\.freisprech\` |
+| Model cache | `~/.freisprech/` (sherpa-onnx models in `sherpa/`) | `%USERPROFILE%\.freisprech\` (sherpa-onnx models in `sherpa\`) |
 
 ## Development
 
@@ -71,6 +84,8 @@ cargo run --release                 # development, uses native/ in the project
 scripts/build-linux.sh              # release: single file in dist/, built in a Debian 12 container
 cargo build --release --features bundle-native   # release for Windows, run on Windows
 ```
+
+The first build downloads the prebuilt static sherpa-onnx libraries (about 25 MB) from its GitHub release.
 
 On Fedora the build needs `alsa-lib-devel` and `libxkbcommon-devel`, and `build-linux.sh` additionally needs `podman`.
 
@@ -87,6 +102,12 @@ git tag 0.2.0 && git push origin 0.2.0
 Or let an agent do all of it: the skill [`bump-version`](.agents/skills/bump-version/SKILL.md) takes the version, updates `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`, verifies the build, commits, and pushes `main` and the tag.
 
 The workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) then builds the Linux and Windows binaries and creates a GitHub release with `SHA256SUMS`, using the version's section of `CHANGELOG.md` as release notes. It aborts if the tag does not match `Cargo.toml` or the changelog has no entries for it. Tags with a suffix such as `0.2.0-rc1` are marked as pre-releases. The workflow can also be started manually under *Actions → Release → Run workflow*; it then only builds (results as artifacts) without creating a release.
+
+## Model licenses
+
+- NVIDIA Nemotron 3.5 ASR Streaming 0.6B: OpenMDW-1.1. The sherpa-onnx variant is k2-fsa's int8 ONNX export ([Hugging Face](https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11)).
+- Parakeet Ultra: created by Moondream (M87 Labs) from NVIDIA's Parakeet TDT 0.6B v3, CC BY 4.0. Freisprech downloads the int8 ONNX conversion made by [Marmalade STT](https://github.com/maxwhipw/marmalade-stt-android) (modified: converted and quantized, no retraining).
+- Silero VAD (pause detection for Parakeet): Silero Team, MIT, in the sherpa-onnx export.
 
 ## Notes
 

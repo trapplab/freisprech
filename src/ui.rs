@@ -15,6 +15,7 @@ use iced::{border, window, Alignment, Element, Length, Size, Subscription, Task,
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::asr;
 use crate::audio;
 use crate::config::Config;
 use crate::controller::Status;
@@ -72,6 +73,8 @@ enum Message {
     /// Animation frame of the busy bar.
     Tick(Instant),
     Language(Language),
+    Backend(asr::Backend),
+    Engine(asr::Model),
     Microphone(Microphone),
     Autostart(bool),
     Install,
@@ -185,6 +188,18 @@ impl App {
                 self.config.language = language.code.to_owned();
                 self.apply_config();
             }
+            Message::Backend(backend) => {
+                if self.config.engine.backend() != backend {
+                    if let Some(first) = backend.models().next() {
+                        self.config.engine = first;
+                        self.apply_config();
+                    }
+                }
+            }
+            Message::Engine(engine) => {
+                self.config.engine = engine;
+                self.apply_config();
+            }
             Message::Microphone(microphone) => {
                 self.config.microphone = microphone.0;
                 self.apply_config();
@@ -265,6 +280,18 @@ impl App {
             self.progress(),
             rule::horizontal(1),
             setting("Language", pick_list(LANGUAGES, language, Message::Language)),
+            setting(
+                "Backend",
+                pick_list(asr::Backend::ALL, Some(self.config.engine.backend()), Message::Backend)
+            ),
+            setting(
+                "Speech model",
+                pick_list(
+                    self.config.engine.backend().models().collect::<Vec<_>>(),
+                    Some(self.config.engine),
+                    Message::Engine
+                )
+            ),
             setting(
                 "Microphone",
                 pick_list(self.microphones.as_slice(), Some(microphone), Message::Microphone)
@@ -433,7 +460,7 @@ impl App {
         self.install_error = None;
 
         let (id, open) = window::open(window::Settings {
-            size: Size::new(520.0, 500.0),
+            size: Size::new(560.0, 580.0),
             resizable: false,
             // Wayland does not tell apps about minimizing, so there is nothing to hide on.
             minimizable: cfg!(windows),

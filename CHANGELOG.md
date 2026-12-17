@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- sherpa-onnx as a second backend, with Parakeet Ultra (typed per phrase) and Nemotron.
+  Backend and speech model are chosen in the settings.
+- `--engine <model>` for `--file` and `--record`.
+
+### Changed
+
+- A model that fails to download or load no longer stops the app; the next dictation
+  tries again.
+
 ## [0.4.0] - 2026-12-17
 
 ### Changed

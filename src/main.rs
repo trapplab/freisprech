@@ -70,6 +70,10 @@ struct Cli {
     #[arg(long, value_name = "CODE")]
     language: Option<String>,
 
+    /// With --file or --record: speech model instead of the setting
+    #[arg(long, value_enum)]
+    engine: Option<asr::Model>,
+
     /// Test: only type this text, without speech recognition
     #[arg(long, value_name = "TEXT")]
     type_text: Option<String>,
@@ -159,7 +163,7 @@ async fn run_test_mode(cli: &Cli) -> Result<()> {
     let language = language::resolve(cli.language.as_deref().unwrap_or(&config.language));
     if cli.file.is_some() || cli.record.is_some() {
         tracing::info!(language, "Language");
-        let engine = AsrEngine::load(asr::DEFAULT_MODEL, |_| {}).await?;
+        let engine = AsrEngine::load(cli.engine.unwrap_or(config.engine), |_| {}).await?;
         if let Some(path) = &cli.file {
             println!("{}", transcribe_file(&engine, &language, path, cli.realtime).await?);
         }

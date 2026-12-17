@@ -34,6 +34,8 @@ pub enum Status {
     Recording,
     /// The last dictation failed; the next one may still work.
     Error(String),
+    /// The model could not be downloaded or loaded; the next dictation tries again.
+    LoadFailed(String),
     /// Setup failed; nothing works until restart.
     Fatal(String),
 }
@@ -50,6 +52,9 @@ impl Status {
             }
             Status::Recording => "Recording – press the shortcut again to stop".into(),
             Status::Error(msg) => format!("Last dictation failed: {msg}"),
+            Status::LoadFailed(msg) => {
+                format!("Model not loaded: {msg} – the shortcut tries again")
+            }
             Status::Fatal(msg) => format!("Error: {msg}"),
         }
     }
@@ -120,7 +125,7 @@ pub fn spawn(
 }
 
 async fn run(
-    config: watch::Receiver<Config>,
+    mut config: watch::Receiver<Config>,
     toggles: mpsc::UnboundedReceiver<()>,
     status: mpsc::UnboundedSender<Status>,
 ) -> Result<()> {
@@ -134,31 +139,75 @@ async fn run(
         shortcut: hotkey.has_shortcut(),
     };
 
-    let _ = status.send(Status::LoadingModel);
-    let progress = status.clone();
-    let engine = AsrEngine::load(asr::DEFAULT_MODEL, move |p| {
-        let _ = progress.send(Status::Downloading(p));
-    })
-    .await?;
-    let _ = status.send(ready.clone());
+    let wanted = config.borrow_and_update().engine;
+    let mut engine = load_engine(wanted, &status, &ready).await;
+    let mut settings_open = true;
 
     loop {
-        match hotkey.next().await {
-            Some(HotkeyEvent::Pressed) => {
-                let settings = config.borrow().clone();
-                let _ = status.send(Status::Recording);
-                match dictate(&engine, &settings, &mut typer, &mut hotkey).await {
-                    Ok(()) => {
-                        let _ = status.send(ready.clone());
+        tokio::select! {
+            event = hotkey.next() => match event {
+                Some(HotkeyEvent::Pressed) => {
+                    let settings = config.borrow().clone();
+                    // Retries a failed load, or catches up with a change made meanwhile.
+                    if engine.as_ref().map(AsrEngine::model) != Some(settings.engine) {
+                        drop(engine.take());
+                        engine = load_engine(settings.engine, &status, &ready).await;
                     }
-                    Err(err) => {
-                        tracing::error!("Dictation failed: {err:#}");
-                        let _ = status.send(Status::Error(format!("{err:#}")));
+                    let Some(engine) = &engine else { continue };
+                    let _ = status.send(Status::Recording);
+                    match dictate(engine, &settings, &mut typer, &mut hotkey).await {
+                        Ok(()) => {
+                            let _ = status.send(ready.clone());
+                        }
+                        Err(err) => {
+                            tracing::error!("Dictation failed: {err:#}");
+                            let _ = status.send(Status::Error(format!("{err:#}")));
+                        }
                     }
                 }
+                Some(HotkeyEvent::Released) => {}
+                None => bail!("Lost connection to the shortcut"),
+            },
+            // A different engine in the settings: switch now, so its download starts
+            // right away instead of at the next dictation.
+            changed = config.changed(), if settings_open => {
+                if changed.is_err() {
+                    settings_open = false;
+                    continue;
+                }
+                let wanted = config.borrow_and_update().engine;
+                if engine.as_ref().map(AsrEngine::model) != Some(wanted) {
+                    // Free the old model's memory before loading the new one.
+                    drop(engine.take());
+                    engine = load_engine(wanted, &status, &ready).await;
+                }
             }
-            Some(HotkeyEvent::Released) => {}
-            None => bail!("Lost connection to the shortcut"),
+        }
+    }
+}
+
+/// Downloads (on first use) and loads a model. A failure is reported in the status and
+/// retried at the next dictation.
+async fn load_engine(
+    model: asr::Model,
+    status: &mpsc::UnboundedSender<Status>,
+    ready: &Status,
+) -> Option<AsrEngine> {
+    let _ = status.send(Status::LoadingModel);
+    let progress = status.clone();
+    let result = AsrEngine::load(model, move |p| {
+        let _ = progress.send(Status::Downloading(p));
+    })
+    .await;
+    match result {
+        Ok(engine) => {
+            let _ = status.send(ready.clone());
+            Some(engine)
+        }
+        Err(err) => {
+            tracing::error!(?model, "Failed to load model: {err:#}");
+            let _ = status.send(Status::LoadFailed(format!("{err:#}")));
+            None
         }
     }
 }
@@ -171,7 +220,7 @@ async fn dictate(
     hotkey: &mut Hotkey,
 ) -> Result<()> {
     let language = language::resolve(&settings.language);
-    tracing::info!(setting = settings.language, language, "Dictation started");
+    tracing::info!(setting = settings.language, language, engine = ?engine.model(), "Dictation started");
     let mut dictation = engine.start_dictation(Some(&language)).await?;
     let (mic, pump) = start_microphone(&dictation, settings.microphone.as_deref())?;
     let mut out = LiveOutput::new(typer);
