@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An opt-in update channel for alpha, beta and release-candidate versions.
 - sherpa-onnx as a second backend, with Parakeet Ultra (typed per phrase) and Nemotron.
   Backend and speech model are chosen in the settings.
 - `--engine <model>` for `--file` and `--record`.

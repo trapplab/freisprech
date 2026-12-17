@@ -76,6 +76,7 @@ enum Message {
     Backend(asr::Backend),
     Engine(asr::Model),
     Microphone(Microphone),
+    PrereleaseUpdates(bool),
     Autostart(bool),
     Install,
     /// Asks for confirmation first.
@@ -204,6 +205,11 @@ impl App {
                 self.config.microphone = microphone.0;
                 self.apply_config();
             }
+            Message::PrereleaseUpdates(enabled) => {
+                self.config.prerelease_updates = enabled;
+                self.update = UpdateState::Unchecked;
+                self.apply_config();
+            }
             Message::Autostart(enabled) => {
                 let result = install::set_autostart(enabled);
                 self.install = install::State::read();
@@ -229,7 +235,7 @@ impl App {
             Message::CheckUpdate => {
                 self.update = UpdateState::Checking;
                 self.install_error = None;
-                return Task::perform(update::check(), |result| {
+                return Task::perform(update::check(self.config.prerelease_updates), |result| {
                     Message::UpdateChecked(result.map_err(|err| format!("{err:#}")))
                 });
             }
@@ -299,6 +305,12 @@ impl App {
             setting("Shortcut", text(self.hotkey_hint())),
             setting("Installation", self.installation()),
             setting("Autostart", self.autostart()),
+            setting(
+                "Pre-releases",
+                checkbox(self.config.prerelease_updates)
+                    .label("Include alpha, beta and release candidates")
+                    .on_toggle(Message::PrereleaseUpdates)
+            ),
             setting("Version", self.version()),
             self.install_note(),
             space::vertical(),
@@ -460,7 +472,7 @@ impl App {
         self.install_error = None;
 
         let (id, open) = window::open(window::Settings {
-            size: Size::new(560.0, 580.0),
+            size: Size::new(560.0, 620.0),
             resizable: false,
             // Wayland does not tell apps about minimizing, so there is nothing to hide on.
             minimizable: cfg!(windows),

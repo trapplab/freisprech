@@ -47,7 +47,20 @@ impl Typer {
             .join("freisprech")
             .join("remote-desktop.token");
         let token = std::fs::read_to_string(&token_file).ok();
-        let (typer, new_token) = Self::open(token.as_deref().map(str::trim)).await?;
+        let restored = token.as_deref().map(str::trim);
+        let (typer, new_token) = match Self::open(restored).await {
+            Ok(opened) => opened,
+            Err(err) if restored.is_some() => {
+                // KWin may accept a persisted portal session but then expose no libei
+                // keyboard device (notably after development runs were killed). A new
+                // session repairs that stale permission instead of making the app fail
+                // before its global shortcut is bound.
+                tracing::warn!("Saved keyboard permission failed, asking again: {err:#}");
+                let _ = std::fs::remove_file(&token_file);
+                Self::open(None).await?
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(new_token) = new_token {
             std::fs::create_dir_all(token_file.parent().unwrap())?;
             std::fs::write(&token_file, new_token)?;

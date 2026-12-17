@@ -19,6 +19,8 @@ pub struct Config {
     /// without discarding the other settings.
     #[serde(deserialize_with = "model_or_default")]
     pub engine: Model,
+    /// Whether update checks include GitHub pre-releases.
+    pub prerelease_updates: bool,
 }
 
 impl Default for Config {
@@ -27,6 +29,7 @@ impl Default for Config {
             language: crate::language::DETECT.into(),
             microphone: None,
             engine: Model::default(),
+            prerelease_updates: false,
         }
     }
 }
@@ -83,12 +86,14 @@ mod tests {
         let config: Config = toml::from_str("language = \"de\"\nengine = \"future-model\"\n").unwrap();
         assert_eq!(config.language, "de");
         assert_eq!(config.engine, Model::default());
+        assert!(!config.prerelease_updates);
     }
 
     #[test]
     fn model_round_trips() {
         let config = Config {
             engine: Model::ParakeetUltra,
+            prerelease_updates: true,
             ..Config::default()
         };
         let text = toml::to_string_pretty(&config).unwrap();
