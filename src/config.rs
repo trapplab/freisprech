@@ -19,6 +19,9 @@ pub struct Config {
     /// without discarding the other settings.
     #[serde(deserialize_with = "model_or_default")]
     pub engine: Model,
+    /// Whether Freisprech may correct the words it typed itself while a phrase is
+    /// recognized (live text for Parakeet); off: Parakeet types each phrase once.
+    pub revise: bool,
     /// Whether update checks include GitHub pre-releases.
     pub prerelease_updates: bool,
 }
@@ -29,6 +32,7 @@ impl Default for Config {
             language: crate::language::DETECT.into(),
             microphone: None,
             engine: Model::default(),
+            revise: true,
             prerelease_updates: false,
         }
     }
@@ -87,6 +91,7 @@ mod tests {
         assert_eq!(config.language, "de");
         assert_eq!(config.engine, Model::default());
         assert!(!config.prerelease_updates);
+        assert!(config.revise);
     }
 
     #[test]

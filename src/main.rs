@@ -12,6 +12,7 @@ mod install;
 mod ipc;
 mod language;
 mod logging;
+mod revise;
 mod tray;
 mod typer;
 mod ui;
@@ -188,7 +189,7 @@ async fn transcribe_file(
     path: &Path,
     realtime: bool,
 ) -> Result<String> {
-    let dictation = engine.start_dictation(Some(language)).await?;
+    let dictation = engine.start_dictation(Some(language), false).await?;
     let input = dictation.input();
     let bytes = std::fs::read(path)?;
     let samples: Vec<i16> = bytes
@@ -214,7 +215,7 @@ async fn record(
 ) -> Result<String> {
     let file = File::create(path).with_context(|| format!("Cannot create {}", path.display()))?;
     let mut file = BufWriter::new(file);
-    let mut dictation = engine.start_dictation(Some(language)).await?;
+    let mut dictation = engine.start_dictation(Some(language), false).await?;
     let input = dictation.input();
     let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<i16>>(32);
     let pump = tokio::spawn(async move {
@@ -234,8 +235,13 @@ async fn record(
         tokio::select! {
             _ = &mut enter => break,
             piece = dictation.next() => match piece {
-                Some(piece) => {
-                    eprint!("{}", piece?);
+                Some(event) => {
+                    match event? {
+                        asr::AsrEvent::Piece(piece) => eprint!("{piece}"),
+                        asr::AsrEvent::Final(phrase) if !phrase.is_empty() => eprint!(" {phrase}"),
+                        asr::AsrEvent::Final(_) => {}
+                        asr::AsrEvent::Partial(_) => {}
+                    }
                     let _ = std::io::stderr().flush();
                 }
                 None => break,

@@ -107,16 +107,30 @@ impl AsrEngine {
 
     /// Opens a transcription. `language` is e.g. `"de"`, `"de-DE"` or `"auto"`; `None`
     /// leaves the engine default. Parakeet detects the language itself and ignores it.
-    pub async fn start_dictation(&self, language: Option<&str>) -> Result<Dictation> {
+    /// `partials`: also send [`AsrEvent::Partial`]s while a phrase is spoken (engines
+    /// that recognize phrase by phrase; costs CPU).
+    pub async fn start_dictation(&self, language: Option<&str>, partials: bool) -> Result<Dictation> {
         let inner = match &self.inner {
             EngineInner::Foundry(engine) => Inner::Foundry(engine.start_dictation(language).await?),
-            EngineInner::Sherpa(engine) => Inner::Sherpa(engine.start_dictation(language)?),
+            EngineInner::Sherpa(engine) => Inner::Sherpa(engine.start_dictation(language, partials)?),
         };
         Ok(Dictation {
             inner,
             text: String::new(),
         })
     }
+}
+
+/// Recognized text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AsrEvent {
+    /// Append-only text from a streaming engine, starting with a space where one belongs:
+    /// once returned, it is never revised.
+    Piece(String),
+    /// The phrase in progress as the latest decode sees it; replaces the previous partial.
+    Partial(String),
+    /// The finished phrase; replaces its partials.
+    Final(String),
 }
 
 /// One running transcription: push audio via [`AudioInput`], read text via [`Dictation::next`].
@@ -139,18 +153,21 @@ impl Dictation {
         }
     }
 
-    /// Next piece of recognized text, or `None` once the session has ended. Pieces are
-    /// append-only and start with a space where one belongs: once returned, a piece is
-    /// never revised.
-    pub async fn next(&mut self) -> Option<Result<String>> {
-        let piece = match &mut self.inner {
-            Inner::Foundry(d) => d.next().await,
+    /// Next recognized text, or `None` once the session has ended.
+    pub async fn next(&mut self) -> Option<Result<AsrEvent>> {
+        let event = match &mut self.inner {
+            Inner::Foundry(d) => d.next().await.map(|piece| piece.map(AsrEvent::Piece)),
             Inner::Sherpa(d) => d.next().await,
         };
-        if let Some(Ok(piece)) = &piece {
-            self.text.push_str(piece);
+        match &event {
+            Some(Ok(AsrEvent::Piece(piece))) => self.text.push_str(piece),
+            Some(Ok(AsrEvent::Final(phrase))) if !phrase.is_empty() => {
+                self.text.push(' ');
+                self.text.push_str(phrase);
+            }
+            _ => {}
         }
-        piece
+        event
     }
 
     /// Signals end of audio; [`next`](Self::next) then yields the remaining text and ends.

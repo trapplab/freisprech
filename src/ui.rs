@@ -76,6 +76,7 @@ enum Message {
     Backend(asr::Backend),
     Engine(asr::Model),
     Microphone(Microphone),
+    Revise(bool),
     PrereleaseUpdates(bool),
     Autostart(bool),
     Install,
@@ -205,6 +206,10 @@ impl App {
                 self.config.microphone = microphone.0;
                 self.apply_config();
             }
+            Message::Revise(enabled) => {
+                self.config.revise = enabled;
+                self.apply_config();
+            }
             Message::PrereleaseUpdates(enabled) => {
                 self.config.prerelease_updates = enabled;
                 self.update = UpdateState::Unchecked;
@@ -301,6 +306,12 @@ impl App {
             setting(
                 "Microphone",
                 pick_list(self.microphones.as_slice(), Some(microphone), Message::Microphone)
+            ),
+            setting(
+                "Live correction",
+                checkbox(self.config.revise)
+                    .label("Type words while speaking and fix them with Backspace (Parakeet)")
+                    .on_toggle(Message::Revise)
             ),
             setting("Shortcut", text(self.hotkey_hint())),
             setting("Installation", self.installation()),

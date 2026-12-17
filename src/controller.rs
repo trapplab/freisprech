@@ -9,11 +9,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::asr::{self, AsrEngine, Dictation};
+use crate::asr::{self, AsrEngine, AsrEvent, Dictation};
 use crate::audio;
 use crate::config::Config;
 use crate::hotkey::{Hotkey, HotkeyEvent};
 use crate::language;
+use crate::revise::{Ledger, Stabilizer};
 use crate::typer::Typer;
 
 #[cfg(target_os = "linux")]
@@ -21,6 +22,8 @@ pub const APP_ID: &str = "io.github.trapplab.Freisprech";
 
 /// Longest wait for the user to let go of the shortcut before typing anyway.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often to look for focus changes and user input while dictating.
+const OBSERVE_INTERVAL: Duration = Duration::from_millis(100);
 /// Longest wait for the controller to release the engine when quitting.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -224,13 +227,17 @@ async fn dictate(
 ) -> Result<()> {
     let language = language::resolve(&settings.language);
     tracing::info!(setting = settings.language, language, engine = ?engine.model(), "Dictation started");
-    let mut dictation = engine.start_dictation(Some(&language)).await?;
+    let mut dictation = engine
+        .start_dictation(Some(&language), settings.revise)
+        .await?;
     let (mic, pump) = start_microphone(&dictation, settings.microphone.as_deref())?;
-    let mut out = LiveOutput::new(typer);
+    let mut out = LiveOutput::new(typer, settings.revise);
+    let mut observe = tokio::time::interval(OBSERVE_INTERVAL);
 
     // Recording: until the shortcut is pressed again.
     loop {
         tokio::select! {
+            _ = observe.tick() => out.typer.observe(),
             event = hotkey.next() => match event {
                 Some(HotkeyEvent::Pressed) => break,
                 Some(HotkeyEvent::Released) => out.release().await?,
@@ -238,7 +245,7 @@ async fn dictate(
             },
             _ = out.hold_expired() => out.release().await?,
             piece = dictation.next() => match piece {
-                Some(piece) => out.push(&piece?).await?,
+                Some(piece) => out.push(piece?).await?,
                 None => break,
             },
         }
@@ -254,7 +261,7 @@ async fn dictate(
             event = hotkey.next() => if event == Some(HotkeyEvent::Released) { out.release().await? },
             _ = out.hold_expired() => out.release().await?,
             piece = dictation.next() => match piece {
-                Some(piece) => out.push(&piece?).await?,
+                Some(piece) => out.push(piece?).await?,
                 None => break,
             },
         }
@@ -265,31 +272,38 @@ async fn dictate(
 }
 
 /// Types recognized text live, but holds it back while the shortcut keys are still down:
-/// otherwise the held Ctrl+Alt would turn the typed letters into shortcuts.
+/// otherwise the held Ctrl+Alt would turn the typed letters into shortcuts. Partials of
+/// the phrase in progress are typed as far as they are stable, and the finished phrase
+/// corrects them (`revise`).
 struct LiveOutput<'a> {
     typer: &'a mut Typer,
-    pending: String,
+    ledger: Ledger,
+    stabilizer: Stabilizer,
     held_until: Option<Instant>,
-    at_start: bool,
 }
 
 impl<'a> LiveOutput<'a> {
-    fn new(typer: &'a mut Typer) -> Self {
+    fn new(typer: &'a mut Typer, revise: bool) -> Self {
+        typer.begin();
+        let max_delete = typer.max_delete();
         let mut out = Self {
             typer,
-            pending: String::new(),
+            ledger: Ledger::new(revise, max_delete),
+            stabilizer: Stabilizer::default(),
             held_until: None,
-            at_start: true,
         };
         out.hold();
         out
     }
 
+    /// Called on the shortcut's key events, which are not changes to the typed text.
     fn hold(&mut self) {
+        self.typer.accept_input();
         self.held_until = Some(Instant::now() + RELEASE_TIMEOUT);
     }
 
     async fn release(&mut self) -> Result<()> {
+        self.typer.accept_input();
         self.held_until = None;
         self.flush().await
     }
@@ -302,10 +316,26 @@ impl<'a> LiveOutput<'a> {
         }
     }
 
-    async fn push(&mut self, piece: &str) -> Result<()> {
-        eprint!("{piece}");
+    async fn push(&mut self, event: AsrEvent) -> Result<()> {
+        match event {
+            AsrEvent::Piece(piece) => {
+                eprint!("{piece}");
+                self.ledger.append(&piece);
+            }
+            AsrEvent::Partial(partial) => {
+                let stable = self.stabilizer.update(&partial);
+                self.ledger.set_phrase(&stable);
+            }
+            AsrEvent::Final(phrase) => {
+                if !phrase.is_empty() {
+                    eprint!(" {phrase}");
+                }
+                self.ledger.set_phrase(&phrase);
+                self.ledger.end_phrase();
+                self.stabilizer.reset();
+            }
+        }
         let _ = std::io::stderr().flush();
-        self.pending.push_str(piece);
         if self.held_until.is_none() {
             self.flush().await?;
         }
@@ -320,17 +350,15 @@ impl<'a> LiveOutput<'a> {
     }
 
     async fn flush(&mut self) -> Result<()> {
-        // The model starts words with a space; don't put one at the start of the field.
-        let text = if self.at_start {
-            self.pending.trim_start()
-        } else {
-            self.pending.as_str()
+        let typer = &*self.typer;
+        let Some(edit) = self.ledger.edit(|| typer.untouched()) else {
+            return Ok(());
         };
-        if !text.is_empty() {
-            self.typer.type_text(text).await?;
-            self.at_start = false;
+        self.typer.backspace(edit.delete).await?;
+        // A skipped character would make later Backspaces reach text that isn't ours.
+        if !edit.insert.is_empty() && !self.typer.type_text(&edit.insert).await? {
+            self.ledger.freeze();
         }
-        self.pending.clear();
         Ok(())
     }
 }

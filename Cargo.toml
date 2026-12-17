@@ -46,7 +46,7 @@ xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] 
 
 [target."cfg(windows)".dependencies]
 tray-icon = { version = "0.25", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # Model downloads are checked with SHA-256; unoptimized it takes over a minute for 650 MB.
 [profile.dev.package.sha2]

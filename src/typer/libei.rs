@@ -133,13 +133,39 @@ impl Typer {
         Ok((typer, new_token))
     }
 
-    pub async fn type_text(&mut self, text: &str) -> Result<()> {
-        self.handle_pending_events().await?;
+    /// Returns `false` if a character could not be typed and was skipped.
+    pub async fn type_text(&mut self, text: &str) -> Result<bool> {
+        let device = self.start_emulating().await?;
+        let mut complete = true;
+        let result = self.send_text(&device, text, &mut complete).await;
+        self.stop_emulating(&device, result)?;
+        Ok(complete)
+    }
 
+    /// Presses Backspace `count` times.
+    pub async fn backspace(&mut self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let device = self.start_emulating().await?;
+        let result = self.send_backspace(&device, count).await;
+        self.stop_emulating(&device, result)
+    }
+
+    async fn start_emulating(&mut self) -> Result<ei::Device> {
+        self.handle_pending_events().await?;
         let device = self.device.device().clone();
         device.start_emulating(self.connection.serial(), self.sequence);
         self.sequence = self.sequence.wrapping_add(1);
+        Ok(device)
+    }
 
+    fn stop_emulating(&self, device: &ei::Device, result: Result<()>) -> Result<()> {
+        device.stop_emulating(self.connection.serial());
+        result.and(self.flush())
+    }
+
+    async fn send_text(&self, device: &ei::Device, text: &str, complete: &mut bool) -> Result<()> {
         match &self.keys {
             None => {
                 let text_iface = self
@@ -147,39 +173,73 @@ impl Typer {
                     .interface::<ei::Text>()
                     .context("Device has no ei_text")?;
                 text_iface.utf8(text);
-                self.frame(&device);
+                self.frame(device);
                 self.flush()?;
             }
             Some(keys) => {
-                let keyboard = self
-                    .device
-                    .interface::<ei::Keyboard>()
-                    .context("Device has no keyboard")?;
                 for c in text.chars() {
                     let Some(stroke) = keys.lookup(c) else {
                         tracing::warn!(?c, "Character not reachable on the keyboard layout");
+                        *complete = false;
                         continue;
                     };
-                    // One key change per frame; several in one frame is a client bug in libei.
-                    for &m in &stroke.modifiers {
-                        keyboard.key(evdev(m), ei::keyboard::KeyState::Press);
-                        self.frame(&device);
-                    }
-                    keyboard.key(evdev(stroke.key), ei::keyboard::KeyState::Press);
-                    self.frame(&device);
-                    keyboard.key(evdev(stroke.key), ei::keyboard::KeyState::Released);
-                    self.frame(&device);
-                    for &m in stroke.modifiers.iter().rev() {
-                        keyboard.key(evdev(m), ei::keyboard::KeyState::Released);
-                        self.frame(&device);
-                    }
-                    self.flush()?;
+                    self.stroke(device, &stroke)?;
                     tokio::time::sleep(KEY_DELAY).await;
                 }
             }
         }
+        Ok(())
+    }
 
-        device.stop_emulating(self.connection.serial());
+    async fn send_backspace(&self, device: &ei::Device, count: usize) -> Result<()> {
+        let stroke = match &self.keys {
+            None => None,
+            Some(keys) => Some(
+                keys.lookup_keysym(xkb::Keysym::BackSpace)
+                    .context("No Backspace key on the keyboard layout")?,
+            ),
+        };
+        for _ in 0..count {
+            match &stroke {
+                None => {
+                    let text_iface = self
+                        .device
+                        .interface::<ei::Text>()
+                        .context("Device has no ei_text")?;
+                    let keysym = xkb::Keysym::BackSpace.raw();
+                    // One keysym change per frame, as for keys.
+                    text_iface.keysym(keysym, ei::keyboard::KeyState::Press);
+                    self.frame(device);
+                    text_iface.keysym(keysym, ei::keyboard::KeyState::Released);
+                    self.frame(device);
+                    self.flush()?;
+                }
+                Some(stroke) => self.stroke(device, stroke)?,
+            }
+            tokio::time::sleep(KEY_DELAY).await;
+        }
+        Ok(())
+    }
+
+    /// Presses and releases one key with its modifiers.
+    fn stroke(&self, device: &ei::Device, stroke: &Stroke) -> Result<()> {
+        let keyboard = self
+            .device
+            .interface::<ei::Keyboard>()
+            .context("Device has no keyboard")?;
+        // One key change per frame; several in one frame is a client bug in libei.
+        for &m in &stroke.modifiers {
+            keyboard.key(evdev(m), ei::keyboard::KeyState::Press);
+            self.frame(device);
+        }
+        keyboard.key(evdev(stroke.key), ei::keyboard::KeyState::Press);
+        self.frame(device);
+        keyboard.key(evdev(stroke.key), ei::keyboard::KeyState::Released);
+        self.frame(device);
+        for &m in stroke.modifiers.iter().rev() {
+            keyboard.key(evdev(m), ei::keyboard::KeyState::Released);
+            self.frame(device);
+        }
         self.flush()
     }
 
@@ -295,11 +355,14 @@ impl KeyMap {
     }
 
     fn lookup(&self, c: char) -> Option<Stroke> {
-        let keysym = match c {
+        self.lookup_keysym(match c {
             '\n' => xkb::Keysym::Return,
             '\t' => xkb::Keysym::Tab,
             _ => xkb::utf32_to_keysym(c as u32),
-        };
+        })
+    }
+
+    fn lookup_keysym(&self, keysym: xkb::Keysym) -> Option<Stroke> {
         let layout = 0;
 
         // Prefer the key/level that needs the fewest modifiers; never rely on Caps Lock.

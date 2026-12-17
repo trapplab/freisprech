@@ -22,6 +22,7 @@ const REMAP_DELAY: Duration = Duration::from_millis(50);
 
 const NO_SYMBOL: Keysym = 0;
 const RETURN: Keysym = 0xff0d;
+const BACKSPACE: Keysym = 0xff08;
 const SHIFT_L: Keysym = 0xffe1;
 const ISO_LEVEL3_SHIFT: Keysym = 0xfe03;
 
@@ -30,6 +31,10 @@ pub struct Typer {
     root: Window,
     /// Unused keycodes we bound to characters the layout lacks, oldest first.
     borrowed: Vec<Keycode>,
+    /// The window that had the focus when we last typed.
+    focus: Option<Window>,
+    /// The focus moved during this dictation.
+    moved: bool,
 }
 
 struct Stroke {
@@ -48,10 +53,75 @@ impl Typer {
             conn,
             root,
             borrowed: Vec::new(),
+            focus: None,
+            moved: false,
         })
     }
 
-    pub async fn type_text(&mut self, text: &str) -> Result<()> {
+    /// Starts a dictation: the focus we type into from now on is the new target.
+    pub fn begin(&mut self) {
+        self.focus = None;
+        self.moved = false;
+    }
+
+    /// Whether the focus has stayed where we typed all along in this dictation.
+    pub fn untouched(&self) -> bool {
+        !self.moved && self.focus.is_some() && self.current_focus() == self.focus
+    }
+
+    /// Notes a focus change between keystrokes, even if the focus comes back later.
+    pub fn observe(&mut self) {
+        if self.focus.is_some() && self.current_focus() != self.focus {
+            self.moved = true;
+        }
+    }
+
+    /// Call before sending keys: a focus other than the one we typed into is a change.
+    fn check_focus_before(&mut self) -> Option<Window> {
+        let before = self.current_focus();
+        if self.focus.is_some() && before != self.focus {
+            self.moved = true;
+        }
+        before
+    }
+
+    /// Call after sending keys: a focus change while typing is a change too.
+    fn check_focus_after(&mut self, before: Option<Window>) {
+        let after = self.current_focus();
+        if after != before {
+            self.moved = true;
+        }
+        self.focus = after;
+    }
+
+    fn current_focus(&self) -> Option<Window> {
+        let focus = self.conn.get_input_focus().ok()?.reply().ok()?.focus;
+        Some(focus)
+    }
+
+    /// Presses Backspace `count` times.
+    pub async fn backspace(&mut self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let key = KeyboardMapping::get(&self.conn)?
+            .keycode_of(BACKSPACE)
+            .context("No Backspace key on the keyboard mapping")?;
+        let before = self.check_focus_before();
+        for _ in 0..count {
+            self.key(key, true)?;
+            self.key(key, false)?;
+            self.conn.flush()?;
+            tokio::time::sleep(KEY_DELAY).await;
+        }
+        self.check_focus_after(before);
+        Ok(())
+    }
+
+    /// Returns `false` if a character could not be typed and was skipped.
+    pub async fn type_text(&mut self, text: &str) -> Result<bool> {
+        let before = self.check_focus_before();
+        let mut complete = true;
         // Fetched every time: the user may have switched the layout.
         let mut mapping = KeyboardMapping::get(&self.conn)?;
         let shift = mapping.keycode_of(SHIFT_L);
@@ -66,6 +136,7 @@ impl Typer {
                     },
                     None => {
                         tracing::warn!(?c, "Character not reachable on the keyboard layout");
+                        complete = false;
                         continue;
                     }
                 },
@@ -81,7 +152,8 @@ impl Typer {
             self.conn.flush()?;
             tokio::time::sleep(KEY_DELAY).await;
         }
-        Ok(())
+        self.check_focus_after(before);
+        Ok(complete)
     }
 
     fn key(&self, key: Keycode, press: bool) -> Result<()> {

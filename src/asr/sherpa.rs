@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc as std_mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use sherpa_onnx::{
@@ -18,7 +18,7 @@ use sherpa_onnx::{
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use super::{DownloadProgress, SAMPLE_RATE};
+use super::{AsrEvent, DownloadProgress, SAMPLE_RATE};
 
 /// A model: where its files come from, and how sherpa-onnx runs it.
 pub struct Spec {
@@ -219,8 +219,9 @@ impl Engine {
     }
 
     /// Starts the worker thread that recognizes the audio. `language` is a hint for
-    /// streaming Nemotron (`"auto"` = detect); Parakeet always detects it.
-    pub fn start_dictation(&self, language: Option<&str>) -> Result<Dictation> {
+    /// streaming Nemotron (`"auto"` = detect); Parakeet always detects it. `partials`:
+    /// Parakeet also re-decodes the phrase in progress (see [`Partials`]).
+    pub fn start_dictation(&self, language: Option<&str>, partials: bool) -> Result<Dictation> {
         let worker = match self {
             Self::Offline { recognizer, vad } => {
                 if language.is_some_and(|l| l != crate::language::DETECT) {
@@ -232,6 +233,8 @@ impl Engine {
                     recognizer: recognizer.clone(),
                     vad,
                     pending: Vec::with_capacity(VAD_WINDOW * 4),
+                    fed: 0,
+                    partials: partials.then(Partials::default),
                 })
             }
             Self::Streaming { recognizer } => {
@@ -272,7 +275,7 @@ enum Audio {
 
 pub struct Dictation {
     audio: std_mpsc::Sender<Audio>,
-    text: mpsc::UnboundedReceiver<String>,
+    text: mpsc::UnboundedReceiver<AsrEvent>,
 }
 
 impl Dictation {
@@ -280,8 +283,8 @@ impl Dictation {
         AudioInput(self.audio.clone())
     }
 
-    /// Next piece of text, or `None` once the audio has ended and everything is recognized.
-    pub async fn next(&mut self) -> Option<Result<String>> {
+    /// Next recognized text, or `None` once the audio has ended and everything is recognized.
+    pub async fn next(&mut self) -> Option<Result<AsrEvent>> {
         self.text.recv().await.map(Ok)
     }
 
@@ -310,15 +313,27 @@ enum Worker {
 impl Worker {
     /// Runs until the audio ends (or every sender is gone), then recognizes the rest.
     /// Dropping `text` at the end ends the dictation's text stream.
-    fn run(mut self, audio: std_mpsc::Receiver<Audio>, text: mpsc::UnboundedSender<String>) {
-        let mut emit = |piece: String| {
-            let _ = text.send(piece);
+    fn run(mut self, audio: std_mpsc::Receiver<Audio>, text: mpsc::UnboundedSender<AsrEvent>) {
+        let mut emit = |event: AsrEvent| {
+            let _ = text.send(event);
         };
-        while let Ok(Audio::Samples(samples)) = audio.recv() {
-            let samples: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
-            match &mut self {
-                Self::Offline(w) => w.feed(&samples, &mut emit),
-                Self::Streaming(w) => w.feed(&samples, &mut emit),
+        'audio: while let Ok(mut message) = audio.recv() {
+            // Take in everything that is queued before decoding a partial: when decoding
+            // falls behind, it catches up instead of showing stale text.
+            loop {
+                let Audio::Samples(samples) = message else { break 'audio };
+                let samples: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+                match &mut self {
+                    Self::Offline(w) => w.feed(&samples, &mut emit),
+                    Self::Streaming(w) => w.feed(&samples, &mut emit),
+                }
+                match audio.try_recv() {
+                    Ok(next) => message = next,
+                    Err(_) => break,
+                }
+            }
+            if let Self::Offline(w) = &mut self {
+                w.partial(&mut emit);
             }
         }
         match &mut self {
@@ -333,20 +348,75 @@ struct OfflineWorker {
     vad: VoiceActivityDetector,
     /// Samples not yet passed to the VAD, less than one window.
     pending: Vec<f32>,
+    /// Samples passed to the VAD so far; the VAD counts segment starts the same way.
+    fed: i64,
+    /// `None`: only finished phrases are recognized.
+    partials: Option<Partials>,
 }
 
+/// Live text for an offline model, as Marmalade STT does it: while speech goes on, the
+/// audio of the phrase in progress is decoded again and again, at most every
+/// [`PARTIAL_INTERVAL`] and never more often than decoding takes. Past
+/// [`PARTIAL_MAX`], the audio up to the quietest moment shortly before the end is
+/// decoded once and its text kept in front, so a partial never decodes more than that.
+#[derive(Default)]
+struct Partials {
+    /// Audio of the phrase in progress, plus a little from before it.
+    audio: Vec<f32>,
+    /// Sample index of `audio[0]` in the dictation.
+    start: i64,
+    /// Text of audio already cut off the front of `audio`.
+    head: String,
+    speaking: bool,
+    /// When the last partial decode started, and how long it took.
+    last: Option<(Instant, Duration)>,
+}
+
+impl Partials {
+    /// Forgets the audio before sample `index`.
+    fn drop_before(&mut self, index: i64) {
+        let n = (index - self.start).clamp(0, self.audio.len() as i64) as usize;
+        self.audio.drain(..n);
+        self.start += n as i64;
+    }
+
+    fn due(&self) -> bool {
+        self.last.is_none_or(|(started, took)| {
+            started.elapsed() >= PARTIAL_INTERVAL.max(took * 2)
+        })
+    }
+}
+
+/// Re-decode the phrase in progress at most this often.
+const PARTIAL_INTERVAL: Duration = Duration::from_millis(200);
+/// Most audio one partial decodes, in seconds.
+const PARTIAL_MAX: f32 = 6.0;
+/// Audio kept from before the VAD noticed speech: it reports speech only after
+/// `min_speech_duration` plus a window, and the first syllable shouldn't be cut.
+const PARTIAL_PREROLL: f32 = 0.6;
+/// No partial for less audio than this.
+const PARTIAL_MIN: f32 = 0.3;
+
 impl OfflineWorker {
-    fn feed(&mut self, samples: &[f32], emit: &mut impl FnMut(String)) {
+    fn feed(&mut self, samples: &[f32], emit: &mut impl FnMut(AsrEvent)) {
         self.pending.extend_from_slice(samples);
         let windows = self.pending.len() / VAD_WINDOW * VAD_WINDOW;
         for window in self.pending[..windows].as_chunks::<VAD_WINDOW>().0 {
             self.vad.accept_waveform(window);
         }
+        self.fed += windows as i64;
+        if let Some(partials) = &mut self.partials {
+            partials.audio.extend_from_slice(&self.pending[..windows]);
+            // Outside speech only the pre-roll is needed.
+            if !self.vad.detected() {
+                partials.drop_before(self.fed - seconds(PARTIAL_PREROLL) as i64);
+            }
+        }
         self.pending.drain(..windows);
         self.recognize_phrases(emit);
     }
 
-    fn finish(&mut self, emit: &mut impl FnMut(String)) {
+    fn finish(&mut self, emit: &mut impl FnMut(AsrEvent)) {
         if !self.pending.is_empty() {
             self.vad.accept_waveform(&self.pending);
         }
@@ -354,27 +424,103 @@ impl OfflineWorker {
         self.recognize_phrases(emit);
     }
 
-    fn recognize_phrases(&mut self, emit: &mut impl FnMut(String)) {
+    /// Recognizes every phrase the VAD has closed.
+    fn recognize_phrases(&mut self, emit: &mut impl FnMut(AsrEvent)) {
         while !self.vad.is_empty() {
-            let samples = self.vad.front().map(|segment| segment.samples().to_vec());
+            let segment = self
+                .vad
+                .front()
+                .map(|segment| (segment.start(), segment.samples().to_vec()));
             self.vad.pop();
-            let Some(samples) = samples else { continue };
-            let started = std::time::Instant::now();
-            let stream = self.recognizer.create_stream();
-            stream.accept_waveform(SAMPLE_RATE as i32, &samples);
-            self.recognizer.decode(&stream);
-            let text = stream.get_result().map(|r| r.text).unwrap_or_default();
-            tracing::debug!(
-                audio_s = samples.len() as f32 / SAMPLE_RATE as f32,
-                decode_ms = started.elapsed().as_millis() as u64,
-                "Phrase recognized"
-            );
-            let text = text.trim();
-            if !text.is_empty() {
-                emit(format!(" {text}"));
+            let Some((start, samples)) = segment else { continue };
+            if let Some(partials) = &mut self.partials {
+                partials.drop_before(start + samples.len() as i64);
+                partials.head.clear();
+                partials.last = None;
             }
+            // Sent even when empty: it ends the phrase, so partials typed for noise are
+            // removed again.
+            emit(AsrEvent::Final(self.decode(&samples, "Phrase recognized")));
         }
     }
+
+    /// Decodes the phrase in progress again, if it is time to.
+    fn partial(&mut self, emit: &mut impl FnMut(AsrEvent)) {
+        let speaking = self.vad.detected();
+        let Some(partials) = &mut self.partials else { return };
+        if speaking && !partials.speaking {
+            partials.drop_before(self.fed - seconds(PARTIAL_PREROLL) as i64);
+            partials.head.clear();
+        }
+        partials.speaking = speaking;
+        if !speaking || !partials.due() || partials.audio.len() < seconds(PARTIAL_MIN) {
+            return;
+        }
+        let started = Instant::now();
+        let mut partials = self.partials.take().expect("checked above");
+        if partials.audio.len() > seconds(PARTIAL_MAX) {
+            let cut = quietest_window(&partials.audio);
+            let head = self.decode(&partials.audio[..cut], "Partial head recognized");
+            if !head.is_empty() {
+                if !partials.head.is_empty() {
+                    partials.head.push(' ');
+                }
+                partials.head.push_str(&head);
+            }
+            partials.drain_front(cut);
+        }
+        let tail = self.decode(&partials.audio, "Partial recognized");
+        let text = [partials.head.as_str(), tail.as_str()]
+            .iter()
+            .filter(|t| !t.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        partials.last = Some((started, started.elapsed()));
+        self.partials = Some(partials);
+        if !text.is_empty() {
+            emit(AsrEvent::Partial(text));
+        }
+    }
+
+    fn decode(&self, samples: &[f32], what: &'static str) -> String {
+        let started = Instant::now();
+        let stream = self.recognizer.create_stream();
+        stream.accept_waveform(SAMPLE_RATE as i32, samples);
+        self.recognizer.decode(&stream);
+        let text = stream.get_result().map(|r| r.text).unwrap_or_default();
+        tracing::debug!(
+            audio_s = samples.len() as f32 / SAMPLE_RATE as f32,
+            decode_ms = started.elapsed().as_millis() as u64,
+            "{what}"
+        );
+        text.trim().to_owned()
+    }
+}
+
+impl Partials {
+    fn drain_front(&mut self, n: usize) {
+        self.audio.drain(..n);
+        self.start += n as i64;
+    }
+}
+
+fn seconds(s: f32) -> usize {
+    (s * SAMPLE_RATE as f32) as usize
+}
+
+/// Where to cut long audio: the start of the quietest VAD window between 2.5 s and 0.5 s
+/// before the end, where a word boundary most likely is.
+fn quietest_window(audio: &[f32]) -> usize {
+    let from = audio.len().saturating_sub(seconds(2.5));
+    let to = audio.len().saturating_sub(seconds(0.5));
+    (from..to.saturating_sub(VAD_WINDOW))
+        .step_by(VAD_WINDOW / 2)
+        .min_by(|&a, &b| {
+            let energy = |i: usize| audio[i..i + VAD_WINDOW].iter().map(|s| s * s).sum::<f32>();
+            energy(a).total_cmp(&energy(b))
+        })
+        .unwrap_or(from)
 }
 
 struct StreamingWorker {
@@ -385,20 +531,20 @@ struct StreamingWorker {
 }
 
 impl StreamingWorker {
-    fn feed(&mut self, samples: &[f32], emit: &mut impl FnMut(String)) {
+    fn feed(&mut self, samples: &[f32], emit: &mut impl FnMut(AsrEvent)) {
         self.stream.accept_waveform(SAMPLE_RATE as i32, samples);
         self.decode(emit);
     }
 
-    fn finish(&mut self, emit: &mut impl FnMut(String)) {
-        let tail = vec![0.0; (STREAM_TAIL * SAMPLE_RATE as f32) as usize];
+    fn finish(&mut self, emit: &mut impl FnMut(AsrEvent)) {
+        let tail = vec![0.0; seconds(STREAM_TAIL)];
         self.stream.accept_waveform(SAMPLE_RATE as i32, &tail);
         self.stream.input_finished();
         self.decode(emit);
     }
 
     /// Decodes what is ready and emits the text that is new since the last call.
-    fn decode(&mut self, emit: &mut impl FnMut(String)) {
+    fn decode(&mut self, emit: &mut impl FnMut(AsrEvent)) {
         while self.recognizer.is_ready(&self.stream) {
             self.recognizer.decode(&self.stream);
         }
@@ -409,7 +555,7 @@ impl StreamingWorker {
         match text.strip_prefix(self.text.as_str()) {
             Some("") => {}
             Some(new) => {
-                emit(new.to_owned());
+                emit(AsrEvent::Piece(new.to_owned()));
                 self.text = text;
             }
             // Greedy transducer output only grows; anything else would need retyping.

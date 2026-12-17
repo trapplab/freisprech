@@ -23,10 +23,12 @@ In the settings, **Backend** and **Speech model** choose the model. It is downlo
 | Backend | Model | Typing | Download |
 |---|---|---|---|
 | Foundry Local | Nemotron 3.5 streaming (default) | live, while you speak | about 760 MB |
-| sherpa-onnx | Parakeet Ultra, 25 European languages | per phrase, after each pause | about 670 MB |
+| sherpa-onnx | Parakeet Ultra, 25 European languages | live with correction (see below), or per phrase | about 670 MB |
 | sherpa-onnx | Nemotron 3.5 streaming (1120 ms) | live, while you speak | about 680 MB |
 
 Parakeet Ultra detects the language itself and ignores the language setting. The two Nemotron entries are different exports of the same model, so each is downloaded separately.
+
+**Live correction** (settings, on by default): while you speak, Parakeet recognizes the phrase again and again and types the words that two passes agree on. At each pause the finished phrase replaces them: Freisprech presses Backspace over the words it typed itself in that phrase (at most 80 characters, 30 on Wayland) and types the correction. It never deletes text of a finished phrase or text it didn't type. It stops correcting for the rest of the dictation once a character couldn't be typed on the keyboard layout, on X11 once the focus has moved, and on Windows also once you pressed a key or used the mouse; Wayland doesn't report focus or input. With live correction off, Parakeet types each phrase once, after the pause. Nemotron is not affected.
 
 Settings (language, speech model, microphone) are available from the tray icon, and on Linux also by starting the program a second time or from the app menu. Quit via the tray menu, or without a tray via the button in the settings window.
 

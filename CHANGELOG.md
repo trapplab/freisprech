@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Live correction for Parakeet Ultra: words appear while you speak and are corrected
+  with Backspace at each pause. Only text Freisprech typed in the phrase is touched.
+  Can be turned off in the settings.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added
