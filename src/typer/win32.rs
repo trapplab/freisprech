@@ -34,9 +34,10 @@ impl Typer {
     }
 
     /// Starts a dictation: earlier input no longer matters.
-    pub fn begin(&mut self) {
+    pub async fn begin(&mut self) -> Result<()> {
         self.last = None;
         self.touched = false;
+        Ok(())
     }
 
     /// Always `true`: `KEYEVENTF_UNICODE` reaches every character.

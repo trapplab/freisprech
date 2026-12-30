@@ -24,18 +24,23 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
 /// After a keyboard shows up, wait this long in case a text-capable device follows.
 const TEXT_DEVICE_GRACE: Duration = Duration::from_millis(300);
+/// Most bytes of UTF-8 in one `ei_text` request. The compositor closes the connection on
+/// a longer one.
+const MAX_UTF8: usize = 254;
 /// Pause between synthetic key strokes so slow applications keep up.
 const KEY_DELAY: Duration = Duration::from_millis(3);
 
 pub struct Typer {
     _portal: RemoteDesktop,
-    _session: Session<RemoteDesktop>,
+    session: Session<RemoteDesktop>,
     connection: Connection,
     events: EiConvertEventStream,
     device: Device,
     /// `None` when the device accepts UTF-8 text directly.
     keys: Option<KeyMap>,
     sequence: u32,
+    /// The connection or the device is gone; [`Typer::begin`] opens a new one.
+    lost: bool,
 }
 
 impl Typer {
@@ -123,14 +128,31 @@ impl Typer {
 
         let typer = Self {
             _portal: portal,
-            _session: session,
+            session,
             connection,
             events,
             device,
             keys,
             sequence: 0,
+            lost: false,
         };
         Ok((typer, new_token))
+    }
+
+    /// Starts a dictation: connects again if the compositor has closed the connection,
+    /// also in the time since the last dictation.
+    pub async fn begin(&mut self) -> Result<()> {
+        if !self.lost {
+            if let Err(err) = self.handle_pending_events().await {
+                tracing::warn!("{err:#}");
+            }
+        }
+        if self.lost {
+            tracing::info!("Connecting the keyboard again");
+            let _ = self.session.close().await;
+            *self = Self::connect().await?;
+        }
+        Ok(())
     }
 
     /// Returns `false` if a character could not be typed and was skipped.
@@ -172,9 +194,15 @@ impl Typer {
                     .device
                     .interface::<ei::Text>()
                     .context("Device has no ei_text")?;
-                text_iface.utf8(text);
-                self.frame(device);
-                self.flush()?;
+                // One request per frame.
+                for (i, part) in utf8_parts(text).enumerate() {
+                    if i > 0 {
+                        tokio::time::sleep(KEY_DELAY).await;
+                    }
+                    text_iface.utf8(part);
+                    self.frame(device);
+                    self.flush()?;
+                }
             }
             Some(keys) => {
                 for c in text.chars() {
@@ -245,11 +273,20 @@ impl Typer {
 
     /// Processes queued compositor events (pings, pause/disconnect) without blocking.
     async fn handle_pending_events(&mut self) -> Result<()> {
-        while let Ok(Some(event)) = timeout(Duration::ZERO, self.events.next()).await {
-            match event? {
+        let result = self.read_pending_events().await;
+        self.lost |= result.is_err();
+        result
+    }
+
+    async fn read_pending_events(&mut self) -> Result<()> {
+        while let Ok(event) = timeout(Duration::ZERO, self.events.next()).await {
+            match event.context("Compositor closed the connection")?? {
                 EiEvent::Disconnected(d) => bail!("Compositor closed the connection: {:?}", d.reason),
                 EiEvent::DevicePaused(e) if e.device == self.device => {
                     bail!("Compositor paused the keyboard")
+                }
+                EiEvent::DeviceRemoved(e) if e.device == self.device => {
+                    bail!("Compositor removed the keyboard")
                 }
                 _ => {}
             }
@@ -268,6 +305,15 @@ impl Typer {
             .flush()
             .map_err(|e| anyhow!("libei connection: {e}"))
     }
+}
+
+/// `text` in parts of at most [`MAX_UTF8`] bytes, cut between characters.
+fn utf8_parts(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (part, rest) = text.split_at(text.floor_char_boundary(MAX_UTF8));
+        text = rest;
+        (!part.is_empty()).then_some(part)
+    })
 }
 
 /// Binds keyboard + text on every seat and returns the best resumed device.
@@ -407,4 +453,21 @@ impl KeyMap {
 
 fn keycodes(keymap: &xkb::Keymap) -> std::ops::RangeInclusive<u32> {
     keymap.min_keycode().raw()..=keymap.max_keycode().raw()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_is_cut_between_characters() {
+        // 'ä' takes two bytes and would straddle the limit.
+        let text = format!("{}{}", "a".repeat(MAX_UTF8 - 1), "ä€".repeat(200));
+        let parts: Vec<&str> = utf8_parts(&text).collect();
+        assert_eq!(parts.concat(), text);
+        assert_eq!(parts[0].len(), MAX_UTF8 - 1);
+        assert!(parts.iter().all(|p| (1..=MAX_UTF8).contains(&p.len())));
+        assert_eq!(utf8_parts(&"a".repeat(MAX_UTF8)).count(), 1);
+        assert_eq!(utf8_parts("").count(), 0);
+    }
 }

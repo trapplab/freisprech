@@ -43,9 +43,13 @@ impl Typer {
     }
 
     /// Starts a dictation.
-    pub fn begin(&mut self) {
-        if let Self::Xtest(typer) = self {
-            typer.begin();
+    pub async fn begin(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Libei(typer) => typer.begin().await,
+            Self::Xtest(typer) => {
+                typer.begin();
+                Ok(())
+            }
         }
     }
 

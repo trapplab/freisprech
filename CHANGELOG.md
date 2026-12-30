@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux (Wayland): a long sentence typed at once made the desktop close the keyboard
+  connection. Long text is now sent in parts.
+- Linux (Wayland): after the desktop closed the keyboard connection, every dictation
+  failed with "Device has no ei_text" until a restart. The next dictation now reconnects.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

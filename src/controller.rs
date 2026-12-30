@@ -236,7 +236,7 @@ async fn dictate(
         .start_dictation(settings.language_for(settings.engine), settings.revise)
         .await?;
     let (mic, pump) = start_microphone(&dictation, settings.microphone.as_deref())?;
-    let mut out = LiveOutput::new(typer, settings.revise);
+    let mut out = LiveOutput::new(typer, settings.revise).await?;
     let mut observe = tokio::time::interval(OBSERVE_INTERVAL);
 
     // Recording: until the shortcut is pressed again.
@@ -288,8 +288,8 @@ struct LiveOutput<'a> {
 }
 
 impl<'a> LiveOutput<'a> {
-    fn new(typer: &'a mut Typer, revise: bool) -> Self {
-        typer.begin();
+    async fn new(typer: &'a mut Typer, revise: bool) -> Result<Self> {
+        typer.begin().await?;
         let max_delete = typer.max_delete();
         let mut out = Self {
             typer,
@@ -298,7 +298,7 @@ impl<'a> LiveOutput<'a> {
             held_until: None,
         };
         out.hold();
-        out
+        Ok(out)
     }
 
     /// Called on the shortcut's key events, which are not changes to the typed text.
