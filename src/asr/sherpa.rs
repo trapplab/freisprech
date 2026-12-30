@@ -3,22 +3,19 @@
 //!   phrase is recognized as a whole, so text arrives phrase by phrase;
 //! - streaming (Nemotron): text arrives while speaking, append-only.
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use sherpa_onnx::{
     OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig, OnlineRecognizer,
     OnlineRecognizerConfig, OnlineStream, OnlineTransducerModelConfig, SileroVadModelConfig,
     VadModelConfig, VoiceActivityDetector,
 };
-use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
 
-use super::{AsrEvent, DownloadProgress, SAMPLE_RATE};
+use super::download::{download_missing, model_dir, ModelFile};
+use super::worker::{num_threads, to_f32, Audio, AudioReceiver, Dictation, TextSender};
+use super::{AsrEvent, SAMPLE_RATE};
 
 /// A model: where its files come from, and how sherpa-onnx runs it.
 pub struct Spec {
@@ -48,15 +45,6 @@ enum Kind {
     Offline,
     /// Streaming transducer, fed continuously.
     Streaming,
-}
-
-/// A file of a model, downloaded once into the model directory and kept only if its
-/// SHA-256 matches.
-struct ModelFile {
-    name: &'static str,
-    url: &'static str,
-    size: u64,
-    sha256: &'static str,
 }
 
 const SILERO_VAD: ModelFile = ModelFile {
@@ -153,11 +141,7 @@ pub enum Engine {
 impl Engine {
     /// Downloads the model on first use (reporting progress in percent) and loads it.
     pub async fn load(spec: &'static Spec, on_progress: impl FnMut(f64) + Send + 'static) -> Result<Self> {
-        let dir = dirs::home_dir()
-            .context("No home directory")?
-            .join(".freisprech")
-            .join("sherpa")
-            .join(spec.dir);
+        let dir = model_dir("sherpa", spec.dir)?;
         download_missing(&dir, &spec.files(), on_progress).await?;
 
         let path = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
@@ -171,7 +155,7 @@ impl Engine {
                 };
                 config.model_config.tokens = path(spec.tokens.name);
                 config.model_config.model_type = Some("nemo_transducer".into());
-                config.model_config.num_threads = num_threads();
+                config.model_config.num_threads = num_threads() as i32;
                 config.decoding_method = Some("greedy_search".into());
                 let vad = VadModelConfig {
                     silero_vad: SileroVadModelConfig {
@@ -203,7 +187,7 @@ impl Engine {
                     joiner: path(spec.joiner.name),
                 };
                 config.model_config.tokens = path(spec.tokens.name);
-                config.model_config.num_threads = num_threads();
+                config.model_config.num_threads = num_threads() as i32;
                 config.decoding_method = Some("greedy_search".into());
                 // One stream per dictation, no resets: text only ever grows.
                 config.enable_endpoint = false;
@@ -249,58 +233,7 @@ impl Engine {
                 })
             }
         };
-        let (audio_tx, audio_rx) = std_mpsc::channel();
-        let (text_tx, text_rx) = mpsc::unbounded_channel();
-        std::thread::Builder::new()
-            .name("sherpa".into())
-            .spawn(move || worker.run(audio_rx, text_tx))?;
-        Ok(Dictation {
-            audio: audio_tx,
-            text: text_rx,
-        })
-    }
-}
-
-/// Threads for the encoder: half the cores, at most 8. The other half stays free for
-/// the desktop and for the audio capture.
-fn num_threads() -> i32 {
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (cores / 2).clamp(1, 8) as i32
-}
-
-enum Audio {
-    Samples(Vec<i16>),
-    End,
-}
-
-pub struct Dictation {
-    audio: std_mpsc::Sender<Audio>,
-    text: mpsc::UnboundedReceiver<AsrEvent>,
-}
-
-impl Dictation {
-    pub fn input(&self) -> AudioInput {
-        AudioInput(self.audio.clone())
-    }
-
-    /// Next recognized text, or `None` once the audio has ended and everything is recognized.
-    pub async fn next(&mut self) -> Option<Result<AsrEvent>> {
-        self.text.recv().await.map(Ok)
-    }
-
-    pub fn end_audio(&self) {
-        let _ = self.audio.send(Audio::End);
-    }
-}
-
-#[derive(Clone)]
-pub struct AudioInput(std_mpsc::Sender<Audio>);
-
-impl AudioInput {
-    pub fn push(&self, samples: &[i16]) -> Result<()> {
-        self.0
-            .send(Audio::Samples(samples.to_vec()))
-            .context("Speech recognition has stopped")
+        Dictation::spawn("sherpa", move |audio, text| worker.run(audio, text))
     }
 }
 
@@ -312,8 +245,7 @@ enum Worker {
 
 impl Worker {
     /// Runs until the audio ends (or every sender is gone), then recognizes the rest.
-    /// Dropping `text` at the end ends the dictation's text stream.
-    fn run(mut self, audio: std_mpsc::Receiver<Audio>, text: mpsc::UnboundedSender<AsrEvent>) {
+    fn run(mut self, audio: AudioReceiver, text: TextSender) {
         let mut emit = |event: AsrEvent| {
             let _ = text.send(event);
         };
@@ -322,7 +254,7 @@ impl Worker {
             // falls behind, it catches up instead of showing stale text.
             loop {
                 let Audio::Samples(samples) = message else { break 'audio };
-                let samples: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+                let samples = to_f32(&samples);
                 match &mut self {
                     Self::Offline(w) => w.feed(&samples, &mut emit),
                     Self::Streaming(w) => w.feed(&samples, &mut emit),
@@ -591,149 +523,6 @@ fn strip_language_tags(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// Lists the files whose SHA-256 was checked, as `<sha256>  <name>` lines, so the hashes
-/// are computed once and not on every start.
-const VERIFIED: &str = "verified.sha256";
-/// Longest wait for the next piece of a download before giving up.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Downloads every file that is missing or doesn't match its SHA-256, reporting progress
-/// in percent of all bytes still to download.
-async fn download_missing(
-    dir: &Path,
-    files: &[&ModelFile],
-    mut on_progress: impl FnMut(f64),
-) -> Result<()> {
-    let marker = dir.join(VERIFIED);
-    let verified = fs::read_to_string(&marker).unwrap_or_default();
-    let mut missing = Vec::new();
-    let mut changed = false;
-    for &file in files {
-        let path = dir.join(file.name);
-        if fs::metadata(&path).ok().map(|m| m.len()) == Some(file.size) {
-            if verified.lines().any(|line| line == verified_line(file)) {
-                continue;
-            }
-            // Complete, but not checked yet (e.g. from an earlier version).
-            changed = true;
-            if tokio::task::spawn_blocking(move || sha256_file(&path)).await?? == file.sha256 {
-                continue;
-            }
-            tracing::warn!(file = file.name, "Checksum mismatch, downloading again");
-        }
-        missing.push(file);
-    }
-    if !missing.is_empty() {
-        download(dir, &missing, &mut on_progress).await?;
-        changed = true;
-    }
-    if changed {
-        let lines: String = files.iter().map(|f| verified_line(f) + "\n").collect();
-        fs::write(&marker, lines).with_context(|| format!("Cannot write {}", marker.display()))?;
-    }
-    Ok(())
-}
-
-fn verified_line(file: &ModelFile) -> String {
-    format!("{}  {}", file.sha256, file.name)
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut file = fs::File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0; 1 << 20];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex(&hasher.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Downloads the files into `dir`, each via a `.part` file that is renamed only once its
-/// size and SHA-256 match.
-async fn download(dir: &Path, files: &[&ModelFile], on_progress: &mut impl FnMut(f64)) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("Cannot create {}", dir.display()))?;
-    let total: u64 = files.iter().map(|file| file.size).sum();
-    tracing::info!(dir = %dir.display(), bytes = total, "Downloading model …");
-
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("freisprech/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(READ_TIMEOUT)
-        .build()?;
-    let mut progress = DownloadProgress::new();
-    // Last reported value in tenths of a percent: the status goes to the UI and the tray,
-    // so it is sent only when it changes, not for every chunk.
-    let mut reported = None;
-    let mut report = |done: u64| {
-        let percent = done as f64 * 100.0 / total as f64;
-        let tenths = (percent * 10.0) as u32;
-        if reported.is_some_and(|r| tenths <= r) {
-            return;
-        }
-        reported = Some(tenths);
-        progress.update(percent);
-        on_progress(percent);
-    };
-    let mut done = 0u64;
-    for &file in files {
-        let target = dir.join(file.name);
-        let part: PathBuf = dir.join(format!("{}.part", file.name));
-        let result = download_file(&client, file, &part, |written| report(done + written)).await;
-        if let Err(err) = result {
-            let _ = fs::remove_file(&part);
-            return Err(err);
-        }
-        fs::rename(&part, &target)?;
-        done += file.size;
-    }
-    DownloadProgress::done();
-    tracing::info!("Model downloaded");
-    Ok(())
-}
-
-async fn download_file(
-    client: &reqwest::Client,
-    file: &ModelFile,
-    part: &Path,
-    mut on_written: impl FnMut(u64),
-) -> Result<()> {
-    let failed = || format!("Failed to download {}", file.url);
-    let mut response = client
-        .get(file.url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .with_context(failed)?;
-    let mut out =
-        fs::File::create(part).with_context(|| format!("Cannot create {}", part.display()))?;
-    let mut hasher = Sha256::new();
-    let mut written = 0u64;
-    while let Some(chunk) = response.chunk().await.with_context(failed)? {
-        out.write_all(&chunk)?;
-        hasher.update(&chunk);
-        written += chunk.len() as u64;
-        on_written(written);
-    }
-    out.flush()?;
-    if written != file.size {
-        bail!("Download of {} incomplete: {written} of {} bytes", file.name, file.size);
-    }
-    let sha256 = hex(&hasher.finalize());
-    if sha256 != file.sha256 {
-        bail!("Download of {} has the wrong checksum: {sha256}", file.name);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

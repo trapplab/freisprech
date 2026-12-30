@@ -1,15 +1,21 @@
-//! Speech recognition. Two backends: Foundry Local (Nemotron) and sherpa-onnx (Parakeet
-//! Ultra, which recognizes each phrase after a pause, and Nemotron). Nemotron streams
-//! text while you speak on both.
+//! Speech recognition. Three backends: Foundry Local (Nemotron), sherpa-onnx (Parakeet
+//! Ultra, which recognizes each phrase after a pause, and Nemotron) and tinyasr (TinyASR,
+//! which revises each sentence until it is finished). Nemotron streams text while you
+//! speak on both.
 
+mod download;
 mod foundry;
 mod sherpa;
+mod tinyasr;
+mod worker;
 
 use std::fmt;
 use std::io::{IsTerminal, Write};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+use crate::language;
 
 /// PCM format the engines expect.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -19,10 +25,11 @@ pub const SAMPLE_RATE: u32 = 16_000;
 pub enum Backend {
     Foundry,
     Sherpa,
+    TinyAsr,
 }
 
 impl Backend {
-    pub const ALL: &[Backend] = &[Backend::Foundry, Backend::Sherpa];
+    pub const ALL: &[Backend] = &[Backend::Foundry, Backend::Sherpa, Backend::TinyAsr];
 
     /// The models this backend offers, in the order the settings list them.
     pub fn models(self) -> impl Iterator<Item = Model> {
@@ -35,6 +42,7 @@ impl fmt::Display for Backend {
         f.write_str(match self {
             Backend::Foundry => "Foundry Local",
             Backend::Sherpa => "sherpa-onnx",
+            Backend::TinyAsr => "tinyasr",
         })
     }
 }
@@ -50,16 +58,29 @@ pub enum Model {
     ParakeetUltra,
     /// NVIDIA Nemotron 3.5 streaming via sherpa-onnx
     SherpaNemotron,
+    /// Telegram's TinyASR via tinyasr
+    TinyAsr,
 }
 
 impl Model {
-    pub const ALL: &[Model] = &[Model::Nemotron, Model::ParakeetUltra, Model::SherpaNemotron];
+    pub const ALL: &[Model] = &[
+        Model::Nemotron,
+        Model::ParakeetUltra,
+        Model::SherpaNemotron,
+        Model::TinyAsr,
+    ];
 
     pub fn backend(self) -> Backend {
         match self {
             Model::Nemotron => Backend::Foundry,
             Model::ParakeetUltra | Model::SherpaNemotron => Backend::Sherpa,
+            Model::TinyAsr => Backend::TinyAsr,
         }
+    }
+
+    /// Whether the model can detect the language from speech.
+    pub fn detects_language(self) -> bool {
+        self != Model::TinyAsr
     }
 }
 
@@ -68,25 +89,51 @@ impl fmt::Display for Model {
         f.write_str(match self {
             Model::Nemotron | Model::SherpaNemotron => "Nemotron 3.5 streaming (live)",
             Model::ParakeetUltra => "Parakeet Ultra (per phrase, 25 European languages)",
+            Model::TinyAsr => "TinyASR (small, one fixed language)",
         })
+    }
+}
+
+/// What has to be loaded for a model and its language setting. Only TinyASR needs another
+/// model for some languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    model: Model,
+    /// `None` for the other models, or if TinyASR doesn't have the language.
+    pack: Option<&'static tinyasr::Pack>,
+}
+
+impl Selection {
+    pub fn new(model: Model, language: &str) -> Self {
+        let pack = match model {
+            Model::TinyAsr => tinyasr::find(language).ok().map(|(pack, _)| pack),
+            _ => None,
+        };
+        Self { model, pack }
     }
 }
 
 /// A loaded ASR model. Load once, then start one [`Dictation`] per recording.
 pub struct AsrEngine {
-    model: Model,
+    selection: Selection,
     inner: EngineInner,
 }
 
 enum EngineInner {
     Foundry(foundry::Engine),
     Sherpa(sherpa::Engine),
+    TinyAsr(tinyasr::Engine),
 }
 
 impl AsrEngine {
     /// Downloads the model on first use (reporting progress in percent) and loads it.
-    pub async fn load(model: Model, on_progress: impl FnMut(f64) + Send + 'static) -> Result<Self> {
-        tracing::info!(?model, "Loading model");
+    /// `language`: the language setting.
+    pub async fn load(
+        model: Model,
+        language: &str,
+        on_progress: impl FnMut(f64) + Send + 'static,
+    ) -> Result<Self> {
+        tracing::info!(?model, language, "Loading model");
         let inner = match model {
             Model::Nemotron => {
                 EngineInner::Foundry(foundry::Engine::load(foundry::NEMOTRON, on_progress).await?)
@@ -97,22 +144,47 @@ impl AsrEngine {
             Model::SherpaNemotron => {
                 EngineInner::Sherpa(sherpa::Engine::load(sherpa::NEMOTRON, on_progress).await?)
             }
+            Model::TinyAsr => {
+                let (pack, _) = tinyasr::find(language)?;
+                EngineInner::TinyAsr(tinyasr::Engine::load(pack, on_progress).await?)
+            }
         };
-        Ok(Self { model, inner })
+        Ok(Self {
+            selection: Selection::new(model, language),
+            inner,
+        })
     }
 
-    pub fn model(&self) -> Model {
-        self.model
+    pub fn selection(&self) -> Selection {
+        self.selection
     }
 
-    /// Opens a transcription. `language` is e.g. `"de"`, `"de-DE"` or `"auto"`; `None`
-    /// leaves the engine default. Parakeet detects the language itself and ignores it.
-    /// `partials`: also send [`AsrEvent::Partial`]s while a phrase is spoken (engines
-    /// that recognize phrase by phrase; costs CPU).
-    pub async fn start_dictation(&self, language: Option<&str>, partials: bool) -> Result<Dictation> {
+    /// Opens a transcription. `language` is the language setting: `"de"`, `"de-DE"`,
+    /// `"system"` or `"auto"`. Parakeet detects the language itself and ignores it; for
+    /// TinyASR it must belong to the loaded [`Selection`]. `partials`: also send
+    /// [`AsrEvent::Partial`]s while a phrase is spoken (engines that recognize phrase by
+    /// phrase).
+    pub async fn start_dictation(&self, language: &str, partials: bool) -> Result<Dictation> {
+        let resolved = match &self.inner {
+            EngineInner::TinyAsr(_) => tinyasr::find(language)?.1,
+            _ => &language::resolve(language),
+        };
+        tracing::info!(
+            setting = language,
+            language = resolved,
+            model = ?self.selection.model,
+            "Dictation started"
+        );
         let inner = match &self.inner {
-            EngineInner::Foundry(engine) => Inner::Foundry(engine.start_dictation(language).await?),
-            EngineInner::Sherpa(engine) => Inner::Sherpa(engine.start_dictation(language, partials)?),
+            EngineInner::Foundry(engine) => {
+                Inner::Foundry(engine.start_dictation(Some(resolved)).await?)
+            }
+            EngineInner::Sherpa(engine) => {
+                Inner::Worker(engine.start_dictation(Some(resolved), partials)?)
+            }
+            EngineInner::TinyAsr(engine) => {
+                Inner::Worker(engine.start_dictation(resolved.to_owned(), partials)?)
+            }
         };
         Ok(Dictation {
             inner,
@@ -141,7 +213,7 @@ pub struct Dictation {
 
 enum Inner {
     Foundry(foundry::Dictation),
-    Sherpa(sherpa::Dictation),
+    Worker(worker::Dictation),
 }
 
 impl Dictation {
@@ -149,7 +221,7 @@ impl Dictation {
     pub fn input(&self) -> AudioInput {
         match &self.inner {
             Inner::Foundry(d) => AudioInput::Foundry(d.input()),
-            Inner::Sherpa(d) => AudioInput::Sherpa(d.input()),
+            Inner::Worker(d) => AudioInput::Worker(d.input()),
         }
     }
 
@@ -157,7 +229,7 @@ impl Dictation {
     pub async fn next(&mut self) -> Option<Result<AsrEvent>> {
         let event = match &mut self.inner {
             Inner::Foundry(d) => d.next().await.map(|piece| piece.map(AsrEvent::Piece)),
-            Inner::Sherpa(d) => d.next().await,
+            Inner::Worker(d) => d.next().await,
         };
         match &event {
             Some(Ok(AsrEvent::Piece(piece))) => self.text.push_str(piece),
@@ -174,7 +246,7 @@ impl Dictation {
     pub fn end_audio(&self) {
         match &self.inner {
             Inner::Foundry(d) => d.end_audio(),
-            Inner::Sherpa(d) => d.end_audio(),
+            Inner::Worker(d) => d.end_audio(),
         }
     }
 
@@ -193,14 +265,14 @@ impl Dictation {
 #[derive(Clone)]
 pub enum AudioInput {
     Foundry(foundry::AudioInput),
-    Sherpa(sherpa::AudioInput),
+    Worker(worker::AudioInput),
 }
 
 impl AudioInput {
     pub fn push(&self, samples: &[i16]) -> Result<()> {
         match self {
             Self::Foundry(input) => input.push(samples),
-            Self::Sherpa(input) => input.push(samples),
+            Self::Worker(input) => input.push(samples),
         }
     }
 }

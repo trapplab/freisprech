@@ -187,16 +187,12 @@ impl App {
             Message::Key(_) => {}
             Message::Tick(now) => self.now = now,
             Message::Language(language) => {
-                self.config.language = language.code.to_owned();
+                self.config.set_language(language.code);
                 self.apply_config();
             }
             Message::Backend(backend) => {
-                if self.config.engine.backend() != backend {
-                    if let Some(first) = backend.models().next() {
-                        self.config.engine = first;
-                        self.apply_config();
-                    }
-                }
+                self.config.set_backend(backend);
+                self.apply_config();
             }
             Message::Engine(engine) => {
                 self.config.engine = engine;
@@ -279,9 +275,15 @@ impl App {
     }
 
     fn view(&self, _window: window::Id) -> Element<'_, Message> {
-        let language = LANGUAGES
+        let engine = self.config.engine;
+        let languages: Vec<Language> = LANGUAGES
             .iter()
-            .find(|l| l.code == self.config.language)
+            .filter(|l| engine.detects_language() || l.code != language::DETECT)
+            .copied()
+            .collect();
+        let language = languages
+            .iter()
+            .find(|l| l.code == self.config.language_for(engine))
             .copied();
         let microphone = Microphone(self.config.microphone.clone());
 
@@ -290,7 +292,7 @@ impl App {
             text(self.status.describe()),
             self.progress(),
             rule::horizontal(1),
-            setting("Language", pick_list(LANGUAGES, language, Message::Language)),
+            setting("Language", pick_list(languages, language, Message::Language)),
             setting(
                 "Backend",
                 pick_list(asr::Backend::ALL, Some(self.config.engine.backend()), Message::Backend)
@@ -310,7 +312,7 @@ impl App {
             setting(
                 "Live correction",
                 checkbox(self.config.revise)
-                    .label("Type words while speaking and fix them with Backspace (Parakeet)")
+                    .label("Type words while speaking and fix them with Backspace (Parakeet, TinyASR)")
                     .on_toggle(Message::Revise)
             ),
             setting("Shortcut", text(self.hotkey_hint())),
@@ -595,7 +597,8 @@ impl fmt::Display for Language {
     }
 }
 
-/// A selection of the model's languages; codes as understood by Foundry Local.
+/// A selection of the models' languages; codes as understood by Foundry Local and
+/// TinyASR, which offers all but [`language::DETECT`].
 const LANGUAGES: &[Language] = &[
     Language { code: language::DETECT, name: "Detect from speech" },
     Language { code: language::SYSTEM, name: "System language" },

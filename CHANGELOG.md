@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Live correction for Parakeet Ultra: words appear while you speak and are corrected
   with Backspace at each pause. Only text Freisprech typed in the phrase is touched.
   Can be turned off in the settings.
+- TinyASR as a third backend: about 35 MB per language group and quick to load. It
+  recognizes one fixed language, which has its own setting. Live correction works with it.
+- Each backend remembers its last speech model when you switch between backends.
 
 ## [0.5.0] - 2026-12-17
 

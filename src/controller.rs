@@ -13,7 +13,6 @@ use crate::asr::{self, AsrEngine, AsrEvent, Dictation};
 use crate::audio;
 use crate::config::Config;
 use crate::hotkey::{Hotkey, HotkeyEvent};
-use crate::language;
 use crate::revise::{Ledger, Stabilizer};
 use crate::typer::Typer;
 
@@ -142,9 +141,10 @@ async fn run(
         shortcut: hotkey.has_shortcut(),
     };
 
-    // The model last loaded or tried; a settings change reloads only if it differs.
-    let mut attempted = config.borrow_and_update().engine;
-    let mut engine = load_engine(attempted, &status, &ready).await;
+    // What was last loaded or tried; a settings change reloads only if it differs.
+    let settings = config.borrow_and_update().clone();
+    let mut attempted = selection(&settings);
+    let mut engine = load_engine(&settings, &status, &ready).await;
     let mut settings_open = true;
 
     loop {
@@ -153,10 +153,11 @@ async fn run(
                 Some(HotkeyEvent::Pressed) => {
                     let settings = config.borrow().clone();
                     // Retries a failed load, or catches up with a change made meanwhile.
-                    if engine.as_ref().map(AsrEngine::model) != Some(settings.engine) {
-                        attempted = settings.engine;
+                    let wanted = selection(&settings);
+                    if engine.as_ref().map(AsrEngine::selection) != Some(wanted) {
+                        attempted = wanted;
                         drop(engine.take());
-                        engine = load_engine(settings.engine, &status, &ready).await;
+                        engine = load_engine(&settings, &status, &ready).await;
                     }
                     let Some(engine) = &engine else { continue };
                     let _ = status.send(Status::Recording);
@@ -180,28 +181,34 @@ async fn run(
                     settings_open = false;
                     continue;
                 }
-                let wanted = config.borrow_and_update().engine;
+                let settings = config.borrow_and_update().clone();
+                let wanted = selection(&settings);
                 if wanted != attempted {
                     attempted = wanted;
                     // Free the old model's memory before loading the new one.
                     drop(engine.take());
-                    engine = load_engine(wanted, &status, &ready).await;
+                    engine = load_engine(&settings, &status, &ready).await;
                 }
             }
         }
     }
 }
 
+fn selection(settings: &Config) -> asr::Selection {
+    asr::Selection::new(settings.engine, settings.language_for(settings.engine))
+}
+
 /// Downloads (on first use) and loads a model. A failure is reported in the status and
 /// retried at the next dictation.
 async fn load_engine(
-    model: asr::Model,
+    settings: &Config,
     status: &mpsc::UnboundedSender<Status>,
     ready: &Status,
 ) -> Option<AsrEngine> {
     let _ = status.send(Status::LoadingModel);
     let progress = status.clone();
-    let result = AsrEngine::load(model, move |p| {
+    let model = settings.engine;
+    let result = AsrEngine::load(model, settings.language_for(model), move |p| {
         let _ = progress.send(Status::Downloading(p));
     })
     .await;
@@ -225,10 +232,8 @@ async fn dictate(
     typer: &mut Typer,
     hotkey: &mut Hotkey,
 ) -> Result<()> {
-    let language = language::resolve(&settings.language);
-    tracing::info!(setting = settings.language, language, engine = ?engine.model(), "Dictation started");
     let mut dictation = engine
-        .start_dictation(Some(&language), settings.revise)
+        .start_dictation(settings.language_for(settings.engine), settings.revise)
         .await?;
     let (mic, pump) = start_microphone(&dictation, settings.microphone.as_deref())?;
     let mut out = LiveOutput::new(typer, settings.revise);

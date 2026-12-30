@@ -2,7 +2,7 @@
 
 **Dictate into any app with local AI.**
 
-Local dictation assistant for Linux and Windows. **Ctrl+Alt+D** starts and stops dictation. Speech is recognized **offline** with [Foundry Local](https://github.com/microsoft/foundry-local) and NVIDIA Nemotron ASR, and typed into the focused text field while you are still speaking. As an alternative, [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) runs Parakeet Ultra or Nemotron. The app runs in the background with a tray icon.
+Local dictation assistant for Linux and Windows. **Ctrl+Alt+D** starts and stops dictation. Speech is recognized **offline** with [Foundry Local](https://github.com/microsoft/foundry-local) and NVIDIA Nemotron ASR, and typed into the focused text field while you are still speaking. As an alternative, [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) runs Parakeet Ultra or Nemotron, and [tinyasr](https://github.com/dkaraush/tinyasr) runs the small TinyASR models. The app runs in the background with a tray icon.
 
 ## Usage
 
@@ -18,17 +18,20 @@ The language is detected from speech, so you can switch languages while dictatin
 
 ### Speech models
 
-In the settings, **Backend** and **Speech model** choose the model. It is downloaded on first use and loaded instead of the previous one.
+In the settings, **Backend** and **Speech model** choose the model. It is downloaded on first use and loaded instead of the previous one. Each backend remembers the model you last used with it.
 
 | Backend | Model | Typing | Download |
 |---|---|---|---|
 | Foundry Local | Nemotron 3.5 streaming (default) | live, while you speak | about 760 MB |
 | sherpa-onnx | Parakeet Ultra, 25 European languages | live with correction (see below), or per phrase | about 670 MB |
 | sherpa-onnx | Nemotron 3.5 streaming (1120 ms) | live, while you speak | about 680 MB |
+| tinyasr | TinyASR, one fixed language | live with correction (see below), or per sentence | about 35 MB per language group |
 
 Parakeet Ultra detects the language itself and ignores the language setting. The two Nemotron entries are different exports of the same model, so each is downloaded separately.
 
-**Live correction** (settings, on by default): while you speak, Parakeet recognizes the phrase again and again and types the words that two passes agree on. At each pause the finished phrase replaces them: Freisprech presses Backspace over the words it typed itself in that phrase (at most 80 characters, 30 on Wayland) and types the correction. It never deletes text of a finished phrase or text it didn't type. It stops correcting for the rest of the dictation once a character couldn't be typed on the keyboard layout, on X11 once the focus has moved, and on Windows also once you pressed a key or used the mouse; Wayland doesn't report focus or input. With live correction off, Parakeet types each phrase once, after the pause. Nemotron is not affected.
+TinyASR can't detect the language, so it has its own **Language** setting, which starts as the *System language* and is kept apart from the one of the other models. A dictation recognizes only that language. The language groups are English/Russian/Ukrainian, French/German, Spanish/Italian/Portuguese, Dutch/Swedish/Danish, Polish/Czech and Turkish; choosing a language from another group downloads and loads that one.
+
+**Live correction** (settings, on by default): while you speak, Parakeet recognizes the phrase again and again and types the words that two passes agree on. At each pause the finished phrase replaces them: Freisprech presses Backspace over the words it typed itself in that phrase (at most 80 characters, 30 on Wayland) and types the correction. It never deletes text of a finished phrase or text it didn't type. It stops correcting for the rest of the dictation once a character couldn't be typed on the keyboard layout, on X11 once the focus has moved, and on Windows also once you pressed a key or used the mouse; Wayland doesn't report focus or input. With live correction off, Parakeet types each phrase once, after the pause. TinyASR works the same way, sentence by sentence. Nemotron is not affected.
 
 Settings (language, speech model, microphone) are available from the tray icon, and on Linux also by starting the program a second time or from the app menu. Quit via the tray menu, or without a tray via the button in the settings window.
 
@@ -50,8 +53,8 @@ Everything goes into the user's home folder, no admin rights needed.
 | `--toggle` | Linux only: start/stop dictation in the running instance (fallback if the desktop offers no global shortcut) |
 | `--file <pcm>` | Test: transcribe a file (16 kHz, mono, s16le) |
 | `--record <pcm>` | Test: dictate until Enter, print the text and save the audio as the model received it, for `--file` |
-| `--language <code>` | With `--file` or `--record`: language instead of the setting, e.g. `en`, `de-DE`, `auto`, `system` |
-| `--engine <model>` | With `--file` or `--record`: speech model instead of the setting: `nemotron`, `parakeet-ultra`, `sherpa-nemotron` |
+| `--language <code>` | With `--file` or `--record`: language instead of the setting, e.g. `en`, `de-DE`, `auto` (not with TinyASR), `system` |
+| `--engine <model>` | With `--file` or `--record`: speech model instead of the setting: `nemotron`, `parakeet-ultra`, `sherpa-nemotron`, `tiny-asr` |
 | `--type-text <text>` | Test: type text without speech recognition |
 
 ## System requirements
@@ -76,7 +79,7 @@ The Linux binary needs glibc ≥ 2.35. Debian's GNOME has no tray by default.
 | Settings | `~/.config/freisprech/config.toml` | `%APPDATA%\freisprech\` |
 | Logs | `~/.local/share/freisprech/logs/` | `%LOCALAPPDATA%\freisprech\logs\` |
 | Native libraries (unpacked by the app) | `~/.local/share/freisprech/native/` | `%LOCALAPPDATA%\freisprech\native\` |
-| Model cache | `~/.freisprech/` (sherpa-onnx models in `sherpa/`) | `%USERPROFILE%\.freisprech\` (sherpa-onnx models in `sherpa\`) |
+| Model cache | `~/.freisprech/` (sherpa-onnx models in `sherpa/`, TinyASR in `tinyasr/`) | `%USERPROFILE%\.freisprech\` (sherpa-onnx models in `sherpa\`, TinyASR in `tinyasr\`) |
 
 ## Development
 
@@ -88,6 +91,8 @@ cargo build --release --features bundle-native   # release for Windows, run on W
 ```
 
 A development build downloads the prebuilt static sherpa-onnx libraries (about 25 MB) from its GitHub release. `fetch-native.sh`/`.ps1` also fetch them into `native/sherpa/` and check their SHA-256; the release builds use that copy (`SHERPA_ONNX_ARCHIVE_DIR`).
+
+`vendor/tinyasr/` is a copy of the tinyasr library (Apache-2.0); its `Cargo.toml` says which version it is and why it is copied.
 
 On Fedora the build needs `alsa-lib-devel` and `libxkbcommon-devel`, and `build-linux.sh` additionally needs `podman`.
 
@@ -109,7 +114,8 @@ The workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) th
 
 - NVIDIA Nemotron 3.5 ASR Streaming 0.6B: OpenMDW-1.1. The sherpa-onnx variant is k2-fsa's int8 ONNX export ([Hugging Face](https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-1120ms-int8-2026-06-11)).
 - Parakeet Ultra: created by Moondream (M87 Labs) from NVIDIA's Parakeet TDT 0.6B v3, CC BY 4.0. Freisprech downloads the int8 ONNX conversion made by [Marmalade STT](https://github.com/maxwhipw/marmalade-stt-android) (modified: converted and quantized, no retraining).
-- Silero VAD (pause detection for Parakeet): Silero Team, MIT, in the sherpa-onnx export.
+- TinyASR: Apache-2.0 ([Hugging Face](https://huggingface.co/TelegramMessenger/TinyASR)).
+- Silero VAD (pause detection for Parakeet and TinyASR): Silero Team, MIT, for Parakeet in the sherpa-onnx export.
 
 ## Notes
 

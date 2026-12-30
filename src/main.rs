@@ -161,16 +161,16 @@ fn uninstall() -> Result<()> {
 
 async fn run_test_mode(cli: &Cli) -> Result<()> {
     let config = Config::load();
-    let language = language::resolve(cli.language.as_deref().unwrap_or(&config.language));
     if cli.file.is_some() || cli.record.is_some() {
-        tracing::info!(language, "Language");
-        let engine = AsrEngine::load(cli.engine.unwrap_or(config.engine), |_| {}).await?;
+        let model = cli.engine.unwrap_or(config.engine);
+        let language = cli.language.as_deref().unwrap_or(config.language_for(model));
+        let engine = AsrEngine::load(model, language, |_| {}).await?;
         if let Some(path) = &cli.file {
-            println!("{}", transcribe_file(&engine, &language, path, cli.realtime).await?);
+            println!("{}", transcribe_file(&engine, language, path, cli.realtime).await?);
         }
         if let Some(path) = &cli.record {
             let microphone = config.microphone.as_deref();
-            println!("{}", record(&engine, &language, microphone, path).await?);
+            println!("{}", record(&engine, language, microphone, path).await?);
         }
     }
     if let Some(text) = &cli.type_text {
@@ -189,7 +189,7 @@ async fn transcribe_file(
     path: &Path,
     realtime: bool,
 ) -> Result<String> {
-    let dictation = engine.start_dictation(Some(language), false).await?;
+    let dictation = engine.start_dictation(language, false).await?;
     let input = dictation.input();
     let bytes = std::fs::read(path)?;
     let samples: Vec<i16> = bytes
@@ -215,7 +215,7 @@ async fn record(
 ) -> Result<String> {
     let file = File::create(path).with_context(|| format!("Cannot create {}", path.display()))?;
     let mut file = BufWriter::new(file);
-    let mut dictation = engine.start_dictation(Some(language), false).await?;
+    let mut dictation = engine.start_dictation(language, false).await?;
     let input = dictation.input();
     let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<i16>>(32);
     let pump = tokio::spawn(async move {

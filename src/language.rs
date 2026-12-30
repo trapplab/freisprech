@@ -61,7 +61,7 @@ fn model_locale(locale: &str) -> Option<&'static str> {
 
 /// Locale of the session, e.g. `de_DE.UTF-8`.
 #[cfg(not(windows))]
-fn system_locale() -> Option<String> {
+pub fn system_locale() -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(|var| std::env::var(var).ok())
@@ -71,7 +71,7 @@ fn system_locale() -> Option<String> {
 /// The user's regional format, e.g. `de-DE`. Chosen over the display language: people often
 /// run an English Windows but speak the language of their region.
 #[cfg(windows)]
-fn system_locale() -> Option<String> {
+pub fn system_locale() -> Option<String> {
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 
     // LOCALE_NAME_MAX_LENGTH

@@ -10,6 +10,7 @@ anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
 cpal = "0.18.2"
 dirs = "7.0.0"
+flate2 = "1.1.10"
 foundry-local-sdk = "2.5.0"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wayland", "x11", "tokio", "crisp", "web-colors"] }
 reqwest = "0.12.28"
@@ -18,6 +19,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.3"
 sherpa-onnx = "2.0.4"
+tinyasr = { path = "vendor/tinyasr" }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 tokio-stream = "0.1.19"
 toml = "1.1.6"
@@ -47,6 +49,10 @@ xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] 
 [target."cfg(windows)".dependencies]
 tray-icon = { version = "0.25", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+# Speech recognition in plain Rust; unoptimized it can't keep up with speech.
+[profile.dev.package.tinyasr]
+opt-level = 3
 
 # Model downloads are checked with SHA-256; unoptimized it takes over a minute for 650 MB.
 [profile.dev.package.sha2]

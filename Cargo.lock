@@ -1315,6 +1315,7 @@ dependencies = [
  "clap",
  "cpal",
  "dirs",
+ "flate2",
  "foundry-local-sdk",
  "iced",
  "ksni",
@@ -1326,6 +1327,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sherpa-onnx",
+ "tinyasr",
  "tokio",
  "tokio-stream",
  "toml",
@@ -4158,6 +4160,10 @@ dependencies = [
  "pkg-config",
  "tracing",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"
