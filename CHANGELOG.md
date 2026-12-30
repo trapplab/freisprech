@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-30
+
 ### Fixed
 
 - Linux (Wayland): a long sentence typed at once made the desktop close the keyboard
@@ -105,7 +107,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tray icon and settings window with language and microphone.
 - Linux (Wayland, via the XDG portals) and Windows single-file binaries.
 
-[Unreleased]: https://github.com/trapplab/freisprech/compare/0.6.0...HEAD
+[Unreleased]: https://github.com/trapplab/freisprech/compare/0.6.1...HEAD
+[0.6.1]: https://github.com/trapplab/freisprech/compare/0.6.0...0.6.1
 [0.6.0]: https://github.com/trapplab/freisprech/compare/0.5.0...0.6.0
 [0.5.0]: https://github.com/trapplab/freisprech/compare/0.4.0...0.5.0
 [0.4.0]: https://github.com/trapplab/freisprech/compare/0.3.2...0.4.0
