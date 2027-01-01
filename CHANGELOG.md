@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reading aloud no longer makes up words for punctuation without text, such as "...".
+
 ## [0.7.0] - 2027-01-01
 
 ### Added

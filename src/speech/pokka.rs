@@ -131,55 +131,75 @@ pub async fn download(voice: &Voice, on_progress: impl FnMut(f64)) -> Result<Pat
     Ok(dir)
 }
 
-/// Loads the model from `dir` and reads `text` aloud. Blocks until everything was heard or
-/// `stop` is set. The model is loaded every time: that takes a fraction of a second, and
-/// it doesn't occupy memory in between.
-pub fn speak(dir: &Path, text: &str, voice: &Voice, stop: &AtomicBool) -> Result<()> {
-    let failed = |err| anyhow!("Failed to load the voice model: {err}");
-    let runtime = Runtime::new(dir, false, "cpu").map_err(failed)?;
-    let frontend = PokkaFrontend::from_bundle_dir(dir).map_err(failed)?;
-    let (_, latents) = runtime.resolve_voice(voice.id, None).map_err(failed)?;
-    let mut playback = Playback::start(SAMPLE_RATE as u32, stop)?;
+fn load_failed(err: String) -> anyhow::Error {
+    anyhow!("Failed to load the voice model: {err}")
+}
 
-    let max_tokens = default_max_tokens(voice.language);
-    let parts = frontend.split_text_for_tts(text, voice.language, voice.variety, max_tokens);
-    for (i, (part, paragraph_end)) in parts.iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let tokens = frontend.encode(voice.language, part, voice.variety);
-        let params = GenParams {
-            max_steps: default_chunk_max_steps(tokens.len()),
-            seed: GenParams::default().seed + i as u64,
-            ..GenParams::default()
-        };
-        let mut monitor =
-            short_chunk_silence_samples(part, tokens.len()).map(SilenceStopMonitor::new);
-        let mut trimmer = StreamSilenceTrimmer::new(DEFAULT_FADE_SAMPLES);
-        let mut result = Ok(true);
-        runtime
-            .stream(&tokens, latents, &params, |pcm| {
-                let (pcm, go_on) = filter_silence_stop(&mut monitor, pcm);
-                if let Some(pcm) = trimmer.push(pcm) {
-                    result = playback.push(&pcm);
-                }
-                go_on && matches!(result, Ok(true))
-            })
-            .map_err(|err| anyhow!("Speech synthesis failed: {err}"))?;
-        if !result? {
-            break;
-        }
-        if let Some(pcm) = trimmer.finish() {
-            playback.push(&pcm)?;
-        }
-        if i + 1 < parts.len() {
-            let pause = if *paragraph_end {
-                DEFAULT_PARAGRAPH_PAUSE_SAMPLES
-            } else {
-                DEFAULT_SENTENCE_PAUSE_SAMPLES
-            };
-            playback.push(&vec![0.0; pause])?;
-        }
+/// The loaded model with the voices that are downloaded.
+pub struct Speaker {
+    runtime: Runtime,
+    frontend: PokkaFrontend,
+}
+
+impl Speaker {
+    /// Loads the model from `dir`, which takes a fraction of a second.
+    pub fn load(dir: &Path) -> Result<Self> {
+        Ok(Self {
+            runtime: Runtime::new(dir, false, "cpu").map_err(load_failed)?,
+            frontend: PokkaFrontend::from_bundle_dir(dir).map_err(load_failed)?,
+        })
     }
-    playback.finish()
+
+    /// Reads `text` aloud. Blocks until everything was heard or `stop` is set.
+    pub fn speak(&self, text: &str, voice: &Voice, stop: &AtomicBool) -> Result<()> {
+        let Self { runtime, frontend } = self;
+        let (_, latents) = runtime.resolve_voice(voice.id, None).map_err(load_failed)?;
+        let mut playback = Playback::start(SAMPLE_RATE as u32, stop)?;
+
+        let max_tokens = default_max_tokens(voice.language);
+        let parts = frontend.split_text_for_tts(text, voice.language, voice.variety, max_tokens);
+        for (i, (part, paragraph_end)) in parts.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            // The model makes up words for punctuation alone, such as "...".
+            if !part.contains(char::is_alphanumeric) {
+                continue;
+            }
+            let tokens = frontend.encode(voice.language, part, voice.variety);
+            let params = GenParams {
+                max_steps: default_chunk_max_steps(tokens.len()),
+                seed: GenParams::default().seed + i as u64,
+                ..GenParams::default()
+            };
+            let mut monitor =
+                short_chunk_silence_samples(part, tokens.len()).map(SilenceStopMonitor::new);
+            let mut trimmer = StreamSilenceTrimmer::new(DEFAULT_FADE_SAMPLES);
+            let mut result = Ok(true);
+            runtime
+                .stream(&tokens, latents, &params, |pcm| {
+                    let (pcm, go_on) = filter_silence_stop(&mut monitor, pcm);
+                    if let Some(pcm) = trimmer.push(pcm) {
+                        result = playback.push(&pcm);
+                    }
+                    go_on && matches!(result, Ok(true))
+                })
+                .map_err(|err| anyhow!("Speech synthesis failed: {err}"))?;
+            if !result? {
+                break;
+            }
+            if let Some(pcm) = trimmer.finish() {
+                playback.push(&pcm)?;
+            }
+            if i + 1 < parts.len() {
+                let pause = if *paragraph_end {
+                    DEFAULT_PARAGRAPH_PAUSE_SAMPLES
+                } else {
+                    DEFAULT_SENTENCE_PAUSE_SAMPLES
+                };
+                playback.push(&vec![0.0; pause])?;
+            }
+        }
+        playback.finish()
+    }
 }

@@ -115,7 +115,9 @@ pub async fn speak(
         return Ok(());
     }
     on_event(Event::Speaking);
-    tokio::task::spawn_blocking(move || pokka::speak(&dir, &text, voice, &stop)).await?
+    // The model is loaded every time, so it doesn't occupy memory in between.
+    tokio::task::spawn_blocking(move || pokka::Speaker::load(&dir)?.speak(&text, voice, &stop))
+        .await?
 }
 
 /// The voice for texts in `language`: the preferred one if it speaks it, else the default.
