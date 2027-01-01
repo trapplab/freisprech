@@ -2,7 +2,9 @@
 //! offers `ei_text`, UTF-8 is sent as is; otherwise every character is mapped through
 //! the compositor's keymap to a key press plus the modifiers (Shift, AltGr) it needs.
 
+use std::future::Future;
 use std::os::unix::net::UnixStream;
+use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -22,6 +24,8 @@ use xkbcommon::xkb;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the compositor gets to announce its devices after the handshake.
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often [`repolled`] looks for an answer that arrived unnoticed.
+const REPOLL_INTERVAL: Duration = Duration::from_millis(50);
 /// After a keyboard shows up, wait this long in case a text-capable device follows.
 const TEXT_DEVICE_GRACE: Duration = Duration::from_millis(300);
 /// Most bytes of UTF-8 in one `ei_text` request. The compositor closes the connection on
@@ -56,10 +60,8 @@ impl Typer {
         let (typer, new_token) = match Self::open(restored).await {
             Ok(opened) => opened,
             Err(err) if restored.is_some() => {
-                // KWin may accept a persisted portal session but then expose no libei
-                // keyboard device (notably after development runs were killed). A new
-                // session repairs that stale permission instead of making the app fail
-                // before its global shortcut is bound.
+                // A new session replaces a stale permission instead of making the app
+                // fail before its global shortcut is bound.
                 tracing::warn!("Saved keyboard permission failed, asking again: {err:#}");
                 let _ = std::fs::remove_file(&token_file);
                 Self::open(None).await?
@@ -95,8 +97,7 @@ impl Typer {
             .context("Keyboard access was not granted")?;
         let new_token = selected.restore_token().map(str::to_owned);
 
-        // Neither step has a timeout of its own; after a crashed run KWin has been seen
-        // to never answer here.
+        // Neither step has a timeout of its own.
         let (connection, mut events) = timeout(CONNECT_TIMEOUT, async {
             let fd = portal
                 .connect_to_eis(&session, ConnectToEISOptions::default())
@@ -109,9 +110,9 @@ impl Typer {
             let socket = UnixStream::from(fd);
             socket.set_nonblocking(true)?;
             let context = ei::Context::new(socket)?;
-            let handshake = context
-                .handshake_tokio("freisprech", ei::handshake::ContextType::Sender)
-                .await?;
+            let handshake =
+                repolled(context.handshake_tokio("freisprech", ei::handshake::ContextType::Sender))
+                    .await?;
             anyhow::Ok(handshake)
         })
         .await
@@ -316,12 +317,24 @@ fn utf8_parts(mut text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Waits for `future`, polling it again every [`REPOLL_INTERVAL`]. The event stream of reis
+/// can go to sleep without a waker, and then never notices the compositor's answer:
+/// <https://github.com/ids1024/reis/pull/35>. With KWin that hit almost every second connection.
+async fn repolled<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    loop {
+        if let Ok(output) = timeout(REPOLL_INTERVAL, future.as_mut()).await {
+            return output;
+        }
+    }
+}
+
 /// Binds keyboard + text on every seat and returns the best resumed device.
 async fn wait_for_device(connection: &Connection, events: &mut EiConvertEventStream) -> Result<Device> {
     let mut keyboard = None;
     let mut deadline = Instant::now() + DEVICE_TIMEOUT;
     loop {
-        let event = match timeout_at(deadline, events.next()).await {
+        let event = match timeout_at(deadline, repolled(events.next())).await {
             Err(_) => break,
             Ok(None) => bail!("libei connection was closed"),
             Ok(Some(event)) => event?,
@@ -458,6 +471,29 @@ fn keycodes(keymap: &xkb::Keymap) -> std::ops::RangeInclusive<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn answer_arriving_in_two_parts_is_noticed() {
+        use std::io::Write;
+
+        // ei_handshake.handshake_version(1): object, length, opcode, version.
+        let mut message = 0u64.to_ne_bytes().to_vec();
+        for word in [20u32, 0, 1] {
+            message.extend(word.to_ne_bytes());
+        }
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let context = ei::Context::new(client).unwrap();
+        let mut events = reis::tokio::EiEventStream::new(context).unwrap();
+
+        server.write_all(&message[..10]).unwrap();
+        // A task of its own, so that nothing but the stream wakes it.
+        let reader = tokio::spawn(async move { matches!(repolled(events.next()).await, Some(Ok(_))) });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        server.write_all(&message[10..]).unwrap();
+        let noticed = timeout(Duration::from_secs(5), reader).await;
+        assert!(noticed.expect("answer not noticed").unwrap());
+    }
 
     #[test]
     fn long_text_is_cut_between_characters() {

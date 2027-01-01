@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Reading aloud no longer makes up words for punctuation without text, such as "...".
+- On Wayland, starting no longer fails at random with "Compositor provided no keyboard
+  device", and the desktop no longer asks for the keyboard permission again because of it.
 
 ## [0.7.0] - 2027-01-01
 
