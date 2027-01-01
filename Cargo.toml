@@ -13,6 +13,7 @@ dirs = "7.0.0"
 flate2 = "1.1.10"
 foundry-local-sdk = "2.5.0"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wayland", "x11", "tokio", "crisp", "web-colors"] }
+pokka-core = { path = "vendor/pokka-core" }
 reqwest = "0.12.28"
 rubato = "5.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -37,21 +38,27 @@ zstd = { version = "0.13", optional = true }
 bundle-native = ["dep:zstd"]
 
 # Wayland text input: RemoteDesktop portal + libei; X11: XTEST and a key grab;
-# tray via StatusNotifierItem
+# tray via StatusNotifierItem; selected text on Wayland: ext-data-control
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3.6"
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "remote_desktop", "screencast", "global_shortcuts"] }
 reis = { version = "0.7.1", features = ["tokio"] }
-rustix = { version = "1.1.5", default-features = false, features = ["std", "time"] }
+rustix = { version = "1.1.5", default-features = false, features = ["event", "std", "time"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 x11rb = { version = "0.13", features = ["xkb", "xtest"] }
 xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] }
 
 [target."cfg(windows)".dependencies]
 tray-icon = { version = "0.25", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # Speech recognition in plain Rust; unoptimized it can't keep up with speech.
 [profile.dev.package.tinyasr]
+opt-level = 3
+
+# Likewise for speech synthesis.
+[profile.dev.package.pokka-core]
 opt-level = 3
 
 # Model downloads are checked with SHA-256; unoptimized it takes over a minute for 650 MB.

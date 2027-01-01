@@ -3,19 +3,20 @@
 //! which revises each sentence until it is finished). Nemotron streams text while you
 //! speak on both.
 
-mod download;
 mod foundry;
 mod sherpa;
 mod tinyasr;
 mod worker;
 
 use std::fmt;
-use std::io::{IsTerminal, Write};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::language;
+use crate::license::License;
+
+pub use worker::num_threads;
 
 /// PCM format the engines expect.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -34,6 +35,23 @@ impl Backend {
     /// The models this backend offers, in the order the settings list them.
     pub fn models(self) -> impl Iterator<Item = Model> {
         Model::ALL.iter().copied().filter(move |m| m.backend() == self)
+    }
+
+    pub fn license(self) -> License {
+        match self {
+            Backend::Foundry => License {
+                name: "MIT",
+                url: "https://github.com/microsoft/Foundry-Local/blob/main/LICENSE",
+            },
+            Backend::Sherpa => License {
+                name: "Apache-2.0",
+                url: "https://github.com/k2-fsa/sherpa-onnx/blob/master/LICENSE",
+            },
+            Backend::TinyAsr => License {
+                name: "Apache-2.0",
+                url: "https://github.com/dkaraush/tinyasr",
+            },
+        }
     }
 }
 
@@ -81,6 +99,23 @@ impl Model {
     /// Whether the model can detect the language from speech.
     pub fn detects_language(self) -> bool {
         self != Model::TinyAsr
+    }
+
+    pub fn license(self) -> License {
+        match self {
+            Model::Nemotron | Model::SherpaNemotron => License {
+                name: "OpenMDW-1.1",
+                url: "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b",
+            },
+            Model::ParakeetUltra => License {
+                name: "CC-BY-4.0",
+                url: "https://huggingface.co/moondream/parakeet-ultra",
+            },
+            Model::TinyAsr => License {
+                name: "Apache-2.0",
+                url: "https://huggingface.co/TelegramMessenger/TinyASR",
+            },
+        }
     }
 }
 
@@ -273,52 +308,6 @@ impl AudioInput {
         match self {
             Self::Foundry(input) => input.push(samples),
             Self::Worker(input) => input.push(samples),
-        }
-    }
-}
-
-/// Download progress on the command line, like the Foundry Local samples. Without a
-/// terminal (started from the desktop), every 10 % goes to the log instead.
-struct DownloadProgress {
-    terminal: bool,
-    /// Last reported value: tenths of a percent on a terminal, else tens.
-    shown: Option<u32>,
-}
-
-impl DownloadProgress {
-    const BAR_WIDTH: usize = 30;
-
-    fn new() -> Self {
-        Self {
-            terminal: std::io::stderr().is_terminal(),
-            shown: None,
-        }
-    }
-
-    fn update(&mut self, percent: f64) {
-        let percent = percent.clamp(0.0, 100.0);
-        let step = if self.terminal { percent * 10.0 } else { percent / 10.0 } as u32;
-        if self.shown.is_some_and(|shown| step <= shown) {
-            return;
-        }
-        self.shown = Some(step);
-        if self.terminal {
-            let filled = (percent / 100.0 * Self::BAR_WIDTH as f64) as usize;
-            eprint!(
-                "\r  Model download [{}{}] {percent:5.1} %",
-                "#".repeat(filled),
-                "-".repeat(Self::BAR_WIDTH - filled)
-            );
-            let _ = std::io::stderr().flush();
-        } else {
-            tracing::info!("Model download: {} %", step * 10);
-        }
-    }
-
-    /// Ends the progress bar's line on a terminal.
-    fn done() {
-        if std::io::stderr().is_terminal() {
-            eprintln!();
         }
     }
 }

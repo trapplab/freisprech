@@ -2,19 +2,18 @@
 //! SHA-256 matches.
 
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-use super::DownloadProgress;
-
 /// A file of a model, downloaded once into the model directory and kept only if its
 /// SHA-256 matches.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ModelFile {
+    /// Path in the model directory, with `/` between folders.
     pub name: &'static str,
     pub url: &'static str,
     pub size: u64,
@@ -126,6 +125,9 @@ async fn download(dir: &Path, files: &[&ModelFile], on_progress: &mut impl FnMut
     for &file in files {
         let target = dir.join(file.name);
         let part: PathBuf = dir.join(format!("{}.part", file.name));
+        if let Some(folder) = target.parent() {
+            fs::create_dir_all(folder)?;
+        }
         let result = download_file(&client, file, &part, |written| report(done + written)).await;
         if let Err(err) = result {
             let _ = fs::remove_file(&part);
@@ -171,4 +173,50 @@ async fn download_file(
         bail!("Download of {} has the wrong checksum: {sha256}", file.name);
     }
     Ok(())
+}
+
+/// Download progress on the command line, like the Foundry Local samples. Without a
+/// terminal (started from the desktop), every 10 % goes to the log instead.
+pub struct DownloadProgress {
+    terminal: bool,
+    /// Last reported value: tenths of a percent on a terminal, else tens.
+    shown: Option<u32>,
+}
+
+impl DownloadProgress {
+    const BAR_WIDTH: usize = 30;
+
+    pub fn new() -> Self {
+        Self {
+            terminal: std::io::stderr().is_terminal(),
+            shown: None,
+        }
+    }
+
+    pub fn update(&mut self, percent: f64) {
+        let percent = percent.clamp(0.0, 100.0);
+        let step = if self.terminal { percent * 10.0 } else { percent / 10.0 } as u32;
+        if self.shown.is_some_and(|shown| step <= shown) {
+            return;
+        }
+        self.shown = Some(step);
+        if self.terminal {
+            let filled = (percent / 100.0 * Self::BAR_WIDTH as f64) as usize;
+            eprint!(
+                "\r  Model download [{}{}] {percent:5.1} %",
+                "#".repeat(filled),
+                "-".repeat(Self::BAR_WIDTH - filled)
+            );
+            let _ = std::io::stderr().flush();
+        } else {
+            tracing::info!("Model download: {} %", step * 10);
+        }
+    }
+
+    /// Ends the progress bar's line on a terminal.
+    pub fn done() {
+        if std::io::stderr().is_terminal() {
+            eprintln!();
+        }
+    }
 }

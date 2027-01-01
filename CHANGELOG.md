@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Read selected text aloud with Ctrl+Alt+F, offline with Pokka Mini in 14 languages (about
+  160 MB, downloaded on first use). Language and voice are in the new "Read aloud" tab of
+  the settings. On Wayland the desktop asks once to confirm the new shortcut.
+- `--speak` (Linux) does the same from a custom shortcut.
+- The settings show the license of every backend, model and voice.
+- `--licenses` prints the licenses of the software Freisprech contains, which are also in
+  `THIRD-PARTY-LICENSES.txt`.
+
+### Changed
+
+- Installation, autostart and updates moved to the "General" tab of the settings.
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed

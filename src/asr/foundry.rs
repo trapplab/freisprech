@@ -9,7 +9,8 @@ use foundry_local_sdk::{
 };
 use tokio_stream::StreamExt;
 
-use super::{DownloadProgress, SAMPLE_RATE};
+use super::SAMPLE_RATE;
+use crate::download::DownloadProgress;
 
 pub const NEMOTRON: &str = "nemotron-3.5-asr-streaming-0.6b";
 

@@ -1,4 +1,5 @@
-//! Global Ctrl+Alt+D shortcut that starts and stops a dictation.
+//! Global shortcuts: Ctrl+Alt+D starts and stops a dictation, Ctrl+Alt+F reads the selected
+//! text aloud.
 
 #[cfg(target_os = "linux")]
 mod portal;
@@ -14,9 +15,12 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
+    /// The dictation shortcut.
     Pressed,
-    /// All keys of the shortcut are up again; typing is safe from here on.
+    /// All keys of the dictation shortcut are up again; typing is safe from here on.
     Released,
+    /// The shortcut for reading aloud was pressed; its release is not reported.
+    ReadAloud,
 }
 
 /// Wayland: via the GlobalShortcuts portal. X11: a key grab.
@@ -35,6 +39,13 @@ impl Shortcut {
         Ok(Self::Portal(portal::Shortcut::bind().await?))
     }
 
+    fn has_read_aloud(&self) -> bool {
+        match self {
+            Self::Portal(shortcut) => shortcut.has_read_aloud(),
+            Self::X11(shortcut) => shortcut.has_read_aloud(),
+        }
+    }
+
     async fn next(&mut self) -> Option<HotkeyEvent> {
         match self {
             Self::Portal(shortcut) => shortcut.next().await,
@@ -43,26 +54,31 @@ impl Shortcut {
     }
 }
 
-/// What starts and stops dictations: the global shortcut if the desktop offers one,
-/// plus `--toggle` commands from other instances.
+/// What starts and stops dictations and reading aloud: the global shortcuts if the desktop
+/// offers them, plus `--toggle` and `--speak` commands from other instances.
 pub struct Hotkey {
     shortcut: Option<Shortcut>,
-    toggles: mpsc::UnboundedReceiver<()>,
+    commands: mpsc::UnboundedReceiver<HotkeyEvent>,
 }
 
 impl Hotkey {
-    /// Binds the global shortcut. Without one (e.g. GNOME before 48), dictations can
+    /// Binds the global shortcuts. Without them (e.g. GNOME before 48), dictations can
     /// still be toggled by a desktop shortcut running `freisprech --toggle`.
-    pub async fn bind(toggles: mpsc::UnboundedReceiver<()>) -> Self {
+    pub async fn bind(commands: mpsc::UnboundedReceiver<HotkeyEvent>) -> Self {
         let shortcut = Shortcut::bind()
             .await
             .inspect_err(|err| tracing::warn!("No global shortcut: {err:#}"))
             .ok();
-        Self { shortcut, toggles }
+        Self { shortcut, commands }
     }
 
     pub fn has_shortcut(&self) -> bool {
         self.shortcut.is_some()
+    }
+
+    /// Whether the shortcut for reading aloud is bound too.
+    pub fn has_read_aloud(&self) -> bool {
+        self.shortcut.as_ref().is_some_and(Shortcut::has_read_aloud)
     }
 
     /// `None` once the global shortcut is lost. A toggle has no key release to report:
@@ -76,7 +92,7 @@ impl Hotkey {
         };
         tokio::select! {
             event = shortcut => event,
-            Some(()) = self.toggles.recv() => Some(HotkeyEvent::Pressed),
+            Some(event) = self.commands.recv() => Some(event),
         }
     }
 }

@@ -29,9 +29,13 @@ fn tooltip(status: &Status) -> String {
 fn icon_rgba(status: &Status) -> Vec<u8> {
     let [r, g, b] = match status {
         Status::Recording => [0xd9, 0x30, 0x25],
+        Status::Speaking => [0x2e, 0x9e, 0x4f],
         Status::Ready { .. } => [0x3d, 0x7e, 0xc9],
         Status::Starting | Status::Downloading(_) | Status::LoadingModel => [0xe0, 0xa1, 0x00],
-        Status::Error(_) | Status::LoadFailed(_) | Status::Fatal(_) => [0x70, 0x70, 0x70],
+        Status::Error(_)
+        | Status::SpeechFailed(_)
+        | Status::LoadFailed(_)
+        | Status::Fatal(_) => [0x70, 0x70, 0x70],
     };
     let center = (ICON_SIZE as f32 - 1.0) / 2.0;
     let radius = ICON_SIZE as f32 / 2.0 - 1.0;

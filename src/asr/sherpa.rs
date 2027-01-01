@@ -13,9 +13,9 @@ use sherpa_onnx::{
     VadModelConfig, VoiceActivityDetector,
 };
 
-use super::download::{download_missing, model_dir, ModelFile};
 use super::worker::{num_threads, to_f32, Audio, AudioReceiver, Dictation, TextSender};
 use super::{AsrEvent, SAMPLE_RATE};
+use crate::download::{download_missing, model_dir, ModelFile};
 
 /// A model: where its files come from, and how sherpa-onnx runs it.
 pub struct Spec {

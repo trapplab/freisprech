@@ -27,6 +27,11 @@ pub struct Config {
     /// Whether Freisprech may correct the words it typed itself while a phrase is
     /// recognized (live text for Parakeet and TinyASR); off: they type each phrase once.
     pub revise: bool,
+    /// Language of the text that is read aloud, e.g. "de"; "auto" = detect from the text.
+    pub speech_language: String,
+    /// Preferred voice, used for texts in its language; `None` or an unknown one = the
+    /// default voice of the language.
+    pub speech_voice: Option<String>,
     /// Whether update checks include GitHub pre-releases.
     pub prerelease_updates: bool,
 }
@@ -40,6 +45,8 @@ impl Default for Config {
             engine: Model::default(),
             last_models: Vec::new(),
             revise: true,
+            speech_language: crate::language::DETECT.into(),
+            speech_voice: None,
             prerelease_updates: false,
         }
     }

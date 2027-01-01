@@ -33,6 +33,8 @@ Only when asked:
 - Don't run `cargo fmt` over the whole repo unasked; it isn't fully formatted yet
 - No new dependencies without asking
 - Keep versions in `scripts/fetch-native.sh` and `.ps1` in sync
+- After changing dependencies or the versions in `scripts/fetch-native.sh`, run
+  `scripts/third-party-licenses.py` (needs Python 3 and network)
 
 ## Git
 

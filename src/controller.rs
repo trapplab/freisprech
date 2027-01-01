@@ -1,4 +1,5 @@
-//! The dictation loop: shortcut -> microphone -> ASR -> live typing.
+//! The main loop. Dictation: shortcut -> microphone -> ASR -> live typing. Reading aloud
+//! (`speech`) runs next to it, and ends when a dictation starts.
 //! Runs on its own thread with its own tokio runtime, next to the UI thread.
 
 use std::io::Write;
@@ -14,6 +15,7 @@ use crate::audio;
 use crate::config::Config;
 use crate::hotkey::{Hotkey, HotkeyEvent};
 use crate::revise::{Ledger, Stabilizer};
+use crate::speech::{self, Reading};
 use crate::typer::Typer;
 
 #[cfg(target_os = "linux")]
@@ -31,11 +33,15 @@ pub enum Status {
     Starting,
     Downloading(f64),
     LoadingModel,
-    /// `shortcut`: whether the global shortcut is bound, else only `--toggle` works.
-    Ready { shortcut: bool },
+    /// Whether the global shortcuts are bound, else only `--toggle` and `--speak` work.
+    Ready { shortcut: bool, read_aloud: bool },
     Recording,
+    /// Reading text aloud.
+    Speaking,
     /// The last dictation failed; the next one may still work.
     Error(String),
+    /// Reading aloud failed; the next time may still work.
+    SpeechFailed(String),
     /// The model could not be downloaded or loaded; the next dictation tries again.
     LoadFailed(String),
     /// Setup failed; nothing works until restart.
@@ -48,12 +54,19 @@ impl Status {
             Status::Starting => "Starting …".into(),
             Status::Downloading(p) => format!("Downloading model … {p:.0} %"),
             Status::LoadingModel => "Loading model …".into(),
-            Status::Ready { shortcut: true } => "Ready – Ctrl+Alt+D starts dictation".into(),
-            Status::Ready { shortcut: false } => {
+            Status::Ready { shortcut: true, read_aloud: true } => {
+                "Ready – Ctrl+Alt+D dictates, Ctrl+Alt+F reads selected text".into()
+            }
+            Status::Ready { shortcut: true, read_aloud: false } => {
+                "Ready – Ctrl+Alt+D starts dictation".into()
+            }
+            Status::Ready { shortcut: false, .. } => {
                 "Ready – no global shortcut, see settings".into()
             }
             Status::Recording => "Recording – press the shortcut again to stop".into(),
+            Status::Speaking => "Reading aloud – press the shortcut again to stop".into(),
             Status::Error(msg) => format!("Last dictation failed: {msg}"),
+            Status::SpeechFailed(msg) => format!("Reading aloud failed: {msg}"),
             Status::LoadFailed(msg) => {
                 format!("Model not loaded: {msg} – the shortcut tries again")
             }
@@ -82,11 +95,11 @@ impl Controller {
     }
 }
 
-/// Starts the controller thread. Settings are read at the start of each dictation;
-/// `toggles` start/stop dictations like the shortcut.
+/// Starts the controller thread. Settings are read at the start of each dictation and
+/// reading; `commands` work like the shortcuts.
 pub fn spawn(
     config: watch::Receiver<Config>,
-    toggles: mpsc::UnboundedReceiver<()>,
+    commands: mpsc::UnboundedReceiver<HotkeyEvent>,
     status: mpsc::UnboundedSender<Status>,
 ) -> Controller {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -106,7 +119,7 @@ pub fn spawn(
             let result = runtime.block_on(async {
                 tokio::select! {
                     _ = shutdown_rx => Ok(()),
-                    result = run(config, toggles, status.clone()) => result,
+                    result = run(config, commands, status.clone()) => result,
                 }
             });
             if let Err(err) = result {
@@ -128,7 +141,7 @@ pub fn spawn(
 
 async fn run(
     mut config: watch::Receiver<Config>,
-    toggles: mpsc::UnboundedReceiver<()>,
+    commands: mpsc::UnboundedReceiver<HotkeyEvent>,
     status: mpsc::UnboundedSender<Status>,
 ) -> Result<()> {
     let _ = status.send(Status::Starting);
@@ -136,28 +149,38 @@ async fn run(
     #[cfg(target_os = "linux")]
     crate::install::register_app().await?;
     let mut typer = Typer::connect().await?;
-    let mut hotkey = Hotkey::bind(toggles).await;
+    let mut hotkey = Hotkey::bind(commands).await;
     let ready = Status::Ready {
         shortcut: hotkey.has_shortcut(),
+        read_aloud: hotkey.has_read_aloud(),
     };
 
     // What was last loaded or tried; a settings change reloads only if it differs.
     let settings = config.borrow_and_update().clone();
     let mut attempted = selection(&settings);
-    let mut engine = load_engine(&settings, &status, &ready).await;
+    // `idle`: the status while nothing is going on.
+    let (mut engine, mut idle) = load_engine(&settings, &status, &ready).await;
     let mut settings_open = true;
+
+    let (speech_tx, mut speech_rx) = mpsc::unbounded_channel();
+    let mut reading: Option<Reading> = None;
+    let mut readings = 0;
+    // The download of a stopped reading goes on and is still shown.
+    let mut voice_downloading = false;
 
     loop {
         tokio::select! {
             event = hotkey.next() => match event {
                 Some(HotkeyEvent::Pressed) => {
+                    // The microphone would hear it.
+                    reading = None;
                     let settings = config.borrow().clone();
                     // Retries a failed load, or catches up with a change made meanwhile.
                     let wanted = selection(&settings);
                     if engine.as_ref().map(AsrEngine::selection) != Some(wanted) {
                         attempted = wanted;
                         drop(engine.take());
-                        engine = load_engine(&settings, &status, &ready).await;
+                        (engine, idle) = load_engine(&settings, &status, &ready).await;
                     }
                     let Some(engine) = &engine else { continue };
                     let _ = status.send(Status::Recording);
@@ -172,8 +195,54 @@ async fn run(
                     }
                 }
                 Some(HotkeyEvent::Released) => {}
+                Some(HotkeyEvent::ReadAloud) => {
+                    if reading.take().is_some() {
+                        let _ = status.send(idle.clone());
+                        continue;
+                    }
+                    let settings = config.borrow().clone();
+                    readings += 1;
+                    reading = Some(Reading::start(
+                        readings,
+                        settings.speech_language,
+                        settings.speech_voice,
+                        speech_tx.clone(),
+                    ));
+                }
                 None => bail!("Lost connection to the shortcut"),
             },
+            Some((id, event)) = speech_rx.recv() => {
+                let current = reading.as_ref().is_some_and(|reading| reading.id == id);
+                match event {
+                    speech::Event::Downloading(percent) => {
+                        voice_downloading = true;
+                        let _ = status.send(Status::Downloading(percent));
+                    }
+                    speech::Event::Speaking => {
+                        voice_downloading = false;
+                        if current {
+                            let _ = status.send(Status::Speaking);
+                        }
+                    }
+                    speech::Event::Finished(result) => {
+                        let shown = current || (voice_downloading && reading.is_none());
+                        voice_downloading = false;
+                        if current {
+                            reading = None;
+                        }
+                        let after = match result {
+                            Ok(()) => idle.clone(),
+                            Err(err) => {
+                                tracing::error!("Reading aloud failed: {err:#}");
+                                Status::SpeechFailed(format!("{err:#}"))
+                            }
+                        };
+                        if shown {
+                            let _ = status.send(after);
+                        }
+                    }
+                }
+            }
             // A different engine in the settings: switch now, so its download starts
             // right away instead of at the next dictation.
             changed = config.changed(), if settings_open => {
@@ -187,7 +256,7 @@ async fn run(
                     attempted = wanted;
                     // Free the old model's memory before loading the new one.
                     drop(engine.take());
-                    engine = load_engine(&settings, &status, &ready).await;
+                    (engine, idle) = load_engine(&settings, &status, &ready).await;
                 }
             }
         }
@@ -198,13 +267,13 @@ fn selection(settings: &Config) -> asr::Selection {
     asr::Selection::new(settings.engine, settings.language_for(settings.engine))
 }
 
-/// Downloads (on first use) and loads a model. A failure is reported in the status and
-/// retried at the next dictation.
+/// Downloads (on first use) and loads a model, and returns it with the resulting status,
+/// which it also reports. A failed load is retried at the next dictation.
 async fn load_engine(
     settings: &Config,
     status: &mpsc::UnboundedSender<Status>,
     ready: &Status,
-) -> Option<AsrEngine> {
+) -> (Option<AsrEngine>, Status) {
     let _ = status.send(Status::LoadingModel);
     let progress = status.clone();
     let model = settings.engine;
@@ -212,17 +281,15 @@ async fn load_engine(
         let _ = progress.send(Status::Downloading(p));
     })
     .await;
-    match result {
-        Ok(engine) => {
-            let _ = status.send(ready.clone());
-            Some(engine)
-        }
+    let (engine, after) = match result {
+        Ok(engine) => (Some(engine), ready.clone()),
         Err(err) => {
             tracing::error!(?model, "Failed to load model: {err:#}");
-            let _ = status.send(Status::LoadFailed(format!("{err:#}")));
-            None
+            (None, Status::LoadFailed(format!("{err:#}")))
         }
-    }
+    };
+    let _ = status.send(after.clone());
+    (engine, after)
 }
 
 /// One dictation from shortcut press to shortcut press, typing text as it is recognized.
@@ -246,6 +313,8 @@ async fn dictate(
             event = hotkey.next() => match event {
                 Some(HotkeyEvent::Pressed) => break,
                 Some(HotkeyEvent::Released) => out.release().await?,
+                // Nothing is read while recording, but its keys are down now.
+                Some(HotkeyEvent::ReadAloud) => out.hold(),
                 None => bail!("Lost connection to the shortcut"),
             },
             _ = out.hold_expired() => out.release().await?,
@@ -263,7 +332,11 @@ async fn dictate(
     dictation.end_audio();
     loop {
         tokio::select! {
-            event = hotkey.next() => if event == Some(HotkeyEvent::Released) { out.release().await? },
+            event = hotkey.next() => match event {
+                Some(HotkeyEvent::Released) => out.release().await?,
+                Some(HotkeyEvent::ReadAloud) => out.hold(),
+                _ => {}
+            },
             _ = out.hold_expired() => out.release().await?,
             piece = dictation.next() => match piece {
                 Some(piece) => out.push(piece?).await?,

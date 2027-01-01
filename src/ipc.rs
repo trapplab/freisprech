@@ -1,7 +1,8 @@
 //! Single instance and remote control via a Unix socket in the runtime directory:
 //! starting the app again opens the settings of the running one, and
-//! `freisprech --toggle` starts/stops a dictation. The latter is for desktops
-//! without the GlobalShortcuts portal (GNOME before 48), where a custom shortcut runs it.
+//! `freisprech --toggle` starts/stops a dictation, `freisprech --speak` reads the selected
+//! text aloud. The latter two are for desktops without the GlobalShortcuts portal (GNOME
+//! before 48), where a custom shortcut runs them.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -10,9 +11,12 @@ use std::path::PathBuf;
 use anyhow::Result;
 use tokio::sync::mpsc;
 
+use crate::hotkey::HotkeyEvent;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Toggle,
+    Speak,
     Settings,
 }
 
@@ -20,6 +24,7 @@ impl Command {
     fn as_str(self) -> &'static str {
         match self {
             Command::Toggle => "toggle",
+            Command::Speak => "speak",
             Command::Settings => "settings",
         }
     }
@@ -27,6 +32,7 @@ impl Command {
     fn parse(line: &str) -> Option<Self> {
         match line {
             "toggle" => Some(Command::Toggle),
+            "speak" => Some(Command::Speak),
             "settings" => Some(Command::Settings),
             _ => None,
         }
@@ -48,7 +54,7 @@ pub fn send(command: Command) -> bool {
 
 /// Receives commands from other instances. Call only after [`send`] found none running.
 pub fn listen(
-    toggle: mpsc::UnboundedSender<()>,
+    shortcuts: mpsc::UnboundedSender<HotkeyEvent>,
     settings: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
     let path = socket_path();
@@ -62,7 +68,8 @@ pub fn listen(
                 continue;
             }
             match Command::parse(line.trim()) {
-                Some(Command::Toggle) => drop(toggle.send(())),
+                Some(Command::Toggle) => drop(shortcuts.send(HotkeyEvent::Pressed)),
+                Some(Command::Speak) => drop(shortcuts.send(HotkeyEvent::ReadAloud)),
                 Some(Command::Settings) => drop(settings.send(())),
                 None => tracing::warn!(line, "Unknown command on the socket"),
             }

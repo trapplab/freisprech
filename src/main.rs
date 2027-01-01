@@ -6,13 +6,17 @@ mod asr;
 mod audio;
 mod config;
 mod controller;
+mod download;
 mod hotkey;
 mod install;
 #[cfg(target_os = "linux")]
 mod ipc;
 mod language;
+mod license;
 mod logging;
 mod revise;
+mod selection;
+mod speech;
 mod tray;
 mod typer;
 mod ui;
@@ -33,7 +37,8 @@ use asr::AsrEngine;
 use config::Config;
 use typer::Typer;
 
-/// Local dictation assistant: Ctrl+Alt+D starts/stops, speech is typed live.
+/// Local dictation assistant: Ctrl+Alt+D starts/stops, speech is typed live. Ctrl+Alt+F
+/// reads the selected text aloud.
 /// Without options it runs in the background with a tray icon.
 #[derive(Parser)]
 struct Cli {
@@ -46,6 +51,16 @@ struct Cli {
     #[cfg(target_os = "linux")]
     #[arg(long)]
     toggle: bool,
+
+    /// Read the selected text aloud in the running instance, or stop reading – for a custom
+    /// shortcut like --toggle
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with = "toggle")]
+    speak: bool,
+
+    /// Print the licenses of Freisprech and the software it contains
+    #[arg(long)]
+    licenses: bool,
 
     /// Remove the installed copy, its menu entry and autostart (model, settings and logs
     /// stay)
@@ -67,7 +82,8 @@ struct Cli {
     record: Option<PathBuf>,
 
     /// With --file or --record: language instead of the setting, e.g. `en`, `de-DE`,
-    /// `auto` (detect from speech) or `system` (system language)
+    /// `auto` (detect from speech) or `system` (system language). With --speak-text: `en`,
+    /// `de`, … or `auto` (detect from the text)
     #[arg(long, value_name = "CODE")]
     language: Option<String>,
 
@@ -82,23 +98,41 @@ struct Cli {
     /// With --type-text: seconds to wait, to switch to another window
     #[arg(long, default_value_t = 3)]
     type_delay: u64,
+
+    /// Test: only read this text aloud
+    #[arg(long, value_name = "TEXT")]
+    speak_text: Option<String>,
 }
 
 fn main() -> Result<()> {
     #[cfg(windows)]
     attach_parent_console();
     let cli = Cli::parse();
-    #[cfg(target_os = "linux")]
-    if cli.toggle {
-        anyhow::ensure!(ipc::send(ipc::Command::Toggle), "Freisprech is not running");
+    if cli.licenses {
+        // A reader that stops early (`| head`) is not an error.
+        let _ = std::io::stdout().write_all(
+            concat!(include_str!("../LICENSE"), "\n", include_str!("../THIRD-PARTY-LICENSES.txt"))
+                .as_bytes(),
+        );
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if cli.toggle || cli.speak {
+        let command = if cli.speak { ipc::Command::Speak } else { ipc::Command::Toggle };
+        anyhow::ensure!(ipc::send(command), "Freisprech is not running");
+        return Ok(());
+    }
+    speech::limit_threads();
     let _log_guard = logging::init()?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), log_dir = %logging::log_dir().display(), "Start");
 
     let result = if cli.uninstall {
         uninstall()
-    } else if cli.file.is_some() || cli.record.is_some() || cli.type_text.is_some() {
+    } else if cli.file.is_some()
+        || cli.record.is_some()
+        || cli.type_text.is_some()
+        || cli.speak_text.is_some()
+    {
         tokio::runtime::Runtime::new()?.block_on(run_test_mode(&cli))
     } else {
         run_app(cli.settings)
@@ -120,7 +154,7 @@ fn attach_parent_console() {
 
 /// Normal operation: controller thread in the background, tray + settings on the main thread.
 fn run_app(show_settings: bool) -> Result<()> {
-    let (toggle_tx, toggle_rx) = mpsc::unbounded_channel();
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (settings_tx, settings_rx) = mpsc::unbounded_channel();
     #[cfg(target_os = "linux")]
     {
@@ -128,17 +162,17 @@ fn run_app(show_settings: bool) -> Result<()> {
             tracing::info!("Already running – opened its settings");
             return Ok(());
         }
-        if let Err(err) = ipc::listen(toggle_tx, settings_tx) {
-            tracing::warn!("Control via --toggle not available: {err:#}");
+        if let Err(err) = ipc::listen(command_tx, settings_tx) {
+            tracing::warn!("Control via --toggle and --speak not available: {err:#}");
         }
     }
     #[cfg(not(target_os = "linux"))]
-    drop((toggle_tx, settings_tx));
+    drop((command_tx, settings_tx));
 
     let config = Config::load();
     let (config_tx, config_rx) = watch::channel(config.clone());
     let (status_tx, status_rx) = mpsc::unbounded_channel();
-    let controller = controller::spawn(config_rx, toggle_rx, status_tx);
+    let controller = controller::spawn(config_rx, command_rx, status_tx);
     let result = ui::run(config, config_tx, status_rx, settings_rx, show_settings);
     controller.shutdown();
     install::spawn_after_exit();
@@ -179,6 +213,11 @@ async fn run_test_mode(cli: &Cli) -> Result<()> {
         let mut typer = Typer::connect().await?;
         countdown(cli.type_delay).await;
         typer.type_text(text).await?;
+    }
+    if let Some(text) = &cli.speak_text {
+        let language = cli.language.as_deref().unwrap_or(&config.speech_language);
+        let voice = config.speech_voice.as_deref();
+        speech::speak(text.clone(), language, voice, Default::default(), |_| {}).await?;
     }
     Ok(())
 }

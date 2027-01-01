@@ -11,9 +11,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
 use tinyasr::{Event, Files, Models, Options, Session, Word};
 
-use super::download::{download_missing, model_dir, ModelFile};
 use super::worker::{num_threads, to_f32, Audio, AudioReceiver, Dictation, TextSender};
 use super::AsrEvent;
+use crate::download::{download_missing, model_dir, ModelFile};
 use crate::language;
 
 /// A model and the languages it is used for.

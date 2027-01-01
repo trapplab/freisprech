@@ -1,4 +1,4 @@
-//! Global shortcut via `RegisterHotKey` on a dedicated message-loop thread.
+//! Global shortcuts via `RegisterHotKey` on a dedicated message-loop thread.
 
 use std::time::Duration;
 
@@ -11,11 +11,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
 use super::HotkeyEvent;
 
-const HOTKEY_ID: i32 = 1;
-const KEY_D: u32 = b'D' as u32;
+const DICTATION: i32 = 1;
+const READ_ALOUD: i32 = 2;
 
 pub struct Shortcut {
     events: mpsc::UnboundedReceiver<HotkeyEvent>,
+    read_aloud: bool,
 }
 
 impl Shortcut {
@@ -25,11 +26,20 @@ impl Shortcut {
         std::thread::Builder::new()
             .name("hotkey".into())
             .spawn(move || message_loop(tx, ready_tx))?;
-        ready_rx
+        let read_aloud = ready_rx
             .await?
             .map_err(|_| anyhow!("Ctrl+Alt+D is already taken by another program"))?;
         tracing::info!(trigger = "Ctrl+Alt+D", "Shortcut active");
-        Ok(Self { events })
+        if read_aloud {
+            tracing::info!(trigger = "Ctrl+Alt+F", "Shortcut active");
+        } else {
+            tracing::warn!("Ctrl+Alt+F is already taken by another program");
+        }
+        Ok(Self { events, read_aloud })
+    }
+
+    pub fn has_read_aloud(&self) -> bool {
+        self.read_aloud
     }
 
     pub async fn next(&mut self) -> Option<HotkeyEvent> {
@@ -38,19 +48,30 @@ impl Shortcut {
 }
 
 /// WM_HOTKEY goes to the queue of the registering thread, so that thread must pump messages.
-fn message_loop(tx: mpsc::UnboundedSender<HotkeyEvent>, ready: oneshot::Sender<Result<(), ()>>) {
+/// `ready` receives whether the shortcut for reading aloud works, or an error if not even
+/// the one for dictation does.
+fn message_loop(tx: mpsc::UnboundedSender<HotkeyEvent>, ready: oneshot::Sender<Result<bool, ()>>) {
     // SAFETY: plain Win32 calls; `msg` is a valid out-pointer for GetMessageW.
     unsafe {
         let modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-        if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, KEY_D) == 0 {
+        let register = |id, key| {
+            RegisterHotKey(std::ptr::null_mut(), id, modifiers, u32::from(key)) != 0
+        };
+        if !register(DICTATION, b'D') {
             let _ = ready.send(Err(()));
             return;
         }
-        let _ = ready.send(Ok(()));
+        let _ = ready.send(Ok(register(READ_ALOUD, b'F')));
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if msg.message != WM_HOTKEY || msg.wParam != HOTKEY_ID as usize {
+            if msg.message != WM_HOTKEY {
+                continue;
+            }
+            if msg.wParam == READ_ALOUD as usize {
+                if tx.send(HotkeyEvent::ReadAloud).is_err() {
+                    return;
+                }
                 continue;
             }
             if tx.send(HotkeyEvent::Pressed).is_err() {

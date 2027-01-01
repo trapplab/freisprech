@@ -21,14 +21,11 @@ use crate::config::Config;
 use crate::controller::Status;
 use crate::install;
 use crate::language;
+use crate::license::License;
 use crate::logging;
+use crate::speech;
 use crate::tray::{Tray, TrayEvent};
 use crate::update;
-
-#[cfg(target_os = "linux")]
-const HOTKEY_HINT: &str = "Ctrl+Alt+D (can be changed in the desktop's keyboard settings)";
-#[cfg(not(target_os = "linux"))]
-const HOTKEY_HINT: &str = "Ctrl+Alt+D";
 
 /// Thickness of the progress bars.
 const BAR_GIRTH: f32 = 6.0;
@@ -72,11 +69,16 @@ enum Message {
     Key(keyboard::Event),
     /// Animation frame of the busy bar.
     Tick(Instant),
+    Tab(Tab),
     Language(Language),
     Backend(asr::Backend),
     Engine(asr::Model),
     Microphone(Microphone),
     Revise(bool),
+    SpeechLanguage(Language),
+    Voice(Voice),
+    /// Opens a web page, e.g. a licence.
+    Open(&'static str),
     PrereleaseUpdates(bool),
     Autostart(bool),
     Install,
@@ -97,6 +99,7 @@ enum Message {
 
 struct App {
     window: Option<window::Id>,
+    tab: Tab,
     status: Status,
     config: Config,
     config_tx: watch::Sender<Config>,
@@ -127,6 +130,7 @@ impl App {
 
         let mut app = Self {
             window: None,
+            tab: Tab::Dictation,
             status: Status::Starting,
             config,
             config_tx,
@@ -186,6 +190,7 @@ impl App {
             }
             Message::Key(_) => {}
             Message::Tick(now) => self.now = now,
+            Message::Tab(tab) => self.tab = tab,
             Message::Language(language) => {
                 self.config.set_language(language.code);
                 self.apply_config();
@@ -206,6 +211,15 @@ impl App {
                 self.config.revise = enabled;
                 self.apply_config();
             }
+            Message::SpeechLanguage(language) => {
+                self.config.speech_language = language.code.to_owned();
+                self.apply_config();
+            }
+            Message::Voice(voice) => {
+                self.config.speech_voice = voice.0.map(|voice| voice.id.to_owned());
+                self.apply_config();
+            }
+            Message::Open(url) => open(url),
             Message::PrereleaseUpdates(enabled) => {
                 self.config.prerelease_updates = enabled;
                 self.update = UpdateState::Unchecked;
@@ -275,57 +289,22 @@ impl App {
     }
 
     fn view(&self, _window: window::Id) -> Element<'_, Message> {
-        let engine = self.config.engine;
-        let languages: Vec<Language> = LANGUAGES
-            .iter()
-            .filter(|l| engine.detects_language() || l.code != language::DETECT)
-            .copied()
-            .collect();
-        let language = languages
-            .iter()
-            .find(|l| l.code == self.config.language_for(engine))
-            .copied();
-        let microphone = Microphone(self.config.microphone.clone());
-
         column![
             text("Freisprech").size(22),
             text(self.status.describe()),
             self.progress(),
+            row![
+                self.tab(Tab::Dictation),
+                self.tab(Tab::ReadAloud),
+                self.tab(Tab::General),
+            ]
+            .spacing(10),
             rule::horizontal(1),
-            setting("Language", pick_list(languages, language, Message::Language)),
-            setting(
-                "Backend",
-                pick_list(asr::Backend::ALL, Some(self.config.engine.backend()), Message::Backend)
-            ),
-            setting(
-                "Speech model",
-                pick_list(
-                    self.config.engine.backend().models().collect::<Vec<_>>(),
-                    Some(self.config.engine),
-                    Message::Engine
-                )
-            ),
-            setting(
-                "Microphone",
-                pick_list(self.microphones.as_slice(), Some(microphone), Message::Microphone)
-            ),
-            setting(
-                "Live correction",
-                checkbox(self.config.revise)
-                    .label("Type words while speaking and fix them with Backspace (Parakeet, TinyASR)")
-                    .on_toggle(Message::Revise)
-            ),
-            setting("Shortcut", text(self.hotkey_hint())),
-            setting("Installation", self.installation()),
-            setting("Autostart", self.autostart()),
-            setting(
-                "Pre-releases",
-                checkbox(self.config.prerelease_updates)
-                    .label("Include alpha, beta and release candidates")
-                    .on_toggle(Message::PrereleaseUpdates)
-            ),
-            setting("Version", self.version()),
-            self.install_note(),
+            match self.tab {
+                Tab::Dictation => self.dictation(),
+                Tab::ReadAloud => self.read_aloud(),
+                Tab::General => self.general(),
+            },
             space::vertical(),
             row![
                 button("Open log folder").on_press(Message::OpenLogDir),
@@ -344,6 +323,134 @@ impl App {
         ]
         .spacing(14)
         .padding(20)
+        .into()
+    }
+
+    fn tab(&self, tab: Tab) -> Element<'_, Message> {
+        let style = if tab == self.tab { button::primary } else { button::text };
+        let label = match tab {
+            Tab::Dictation => "Dictation",
+            Tab::ReadAloud => "Read aloud",
+            Tab::General => "General",
+        };
+        button(label).style(style).on_press(Message::Tab(tab)).into()
+    }
+
+    fn dictation(&self) -> Element<'_, Message> {
+        let engine = self.config.engine;
+        let backend = engine.backend();
+        let languages: Vec<Language> = LANGUAGES
+            .iter()
+            .filter(|l| engine.detects_language() || l.code != language::DETECT)
+            .copied()
+            .collect();
+        let language = languages
+            .iter()
+            .find(|l| l.code == self.config.language_for(engine))
+            .copied();
+        let microphone = Microphone(self.config.microphone.clone());
+
+        column![
+            setting("Language", pick_list(languages, language, Message::Language)),
+            setting(
+                "Backend",
+                licensed(
+                    pick_list(asr::Backend::ALL, Some(backend), Message::Backend),
+                    backend.license()
+                )
+            ),
+            setting(
+                "Speech model",
+                licensed(
+                    pick_list(
+                        backend.models().collect::<Vec<_>>(),
+                        Some(engine),
+                        Message::Engine
+                    ),
+                    engine.license()
+                )
+            ),
+            setting(
+                "Microphone",
+                pick_list(self.microphones.as_slice(), Some(microphone), Message::Microphone)
+            ),
+            setting(
+                "Live correction",
+                checkbox(self.config.revise)
+                    .label("Type words while speaking and fix them with Backspace (Parakeet, TinyASR)")
+                    .on_toggle(Message::Revise)
+            ),
+            setting("Shortcut", text(self.hotkey_hint("Ctrl+Alt+D", "--toggle"))),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn read_aloud(&self) -> Element<'_, Message> {
+        let detect = Language { code: language::DETECT, name: "Detect from the text" };
+        let languages: Vec<Language> = std::iter::once(detect)
+            .chain(speech::LANGUAGES.iter().map(|&(code, name)| Language { code, name }))
+            .collect();
+        let language = languages
+            .iter()
+            .find(|l| l.code == self.config.speech_language)
+            .copied();
+        // A fixed language offers its voices. Otherwise a voice is a preference for texts
+        // in its language.
+        let preferred = self.config.speech_voice.as_deref();
+        let fixed = language.filter(|l| *l != detect);
+        let voices: Vec<Voice> = fixed
+            .is_none()
+            .then_some(Voice(None))
+            .into_iter()
+            .chain(
+                speech::VOICES
+                    .iter()
+                    .filter(|v| fixed.is_none_or(|l| l.code == v.language))
+                    .map(|v| Voice(Some(v))),
+            )
+            .collect();
+        let voice = Voice(match fixed {
+            Some(language) => speech::find_voice(language.code, preferred),
+            None => speech::VOICES.iter().find(|v| Some(v.id) == preferred),
+        });
+        let voice_license = voice.0.map_or(
+            License { name: "depends on the voice", url: speech::VOICES_URL },
+            speech::Voice::license,
+        );
+
+        column![
+            setting("Language", pick_list(languages, language, Message::SpeechLanguage)),
+            setting("Speech model", licensed(text("Pokka Mini"), speech::LICENSE)),
+            setting(
+                "Voice",
+                licensed(pick_list(voices, Some(voice), Message::Voice), voice_license)
+            ),
+            setting("Shortcut", text(self.hotkey_hint("Ctrl+Alt+F", "--speak"))),
+            text(
+                "Select text in any app and press the shortcut to hear it. Press it again to \
+                 stop. The model (about 160 MB) is downloaded on first use."
+            )
+            .size(12),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn general(&self) -> Element<'_, Message> {
+        column![
+            setting("Installation", self.installation()),
+            setting("Autostart", self.autostart()),
+            setting(
+                "Pre-releases",
+                checkbox(self.config.prerelease_updates)
+                    .label("Include alpha, beta and release candidates")
+                    .on_toggle(Message::PrereleaseUpdates)
+            ),
+            setting("Version", self.version()),
+            self.install_note(),
+        ]
+        .spacing(14)
         .into()
     }
 
@@ -485,7 +592,7 @@ impl App {
         self.install_error = None;
 
         let (id, open) = window::open(window::Settings {
-            size: Size::new(560.0, 620.0),
+            size: Size::new(720.0, 580.0),
             resizable: false,
             // Wayland does not tell apps about minimizing, so there is nothing to hide on.
             minimizable: cfg!(windows),
@@ -501,16 +608,24 @@ impl App {
         open.discard()
     }
 
-    fn hotkey_hint(&self) -> String {
-        match self.status {
-            Status::Ready { shortcut: false } => format!(
-                "Not available – create your own shortcut that runs \"{} --toggle\"",
+    /// `option` does the same as the shortcut `keys` on the command line.
+    fn hotkey_hint(&self, keys: &str, option: &str) -> String {
+        let missing = match self.status {
+            Status::Ready { shortcut: false, .. } => true,
+            Status::Ready { read_aloud: false, .. } => option == "--speak",
+            _ => false,
+        };
+        if missing && cfg!(windows) {
+            format!("{keys} is already taken by another program")
+        } else if missing {
+            format!(
+                "Not available – create your own shortcut that runs \"{} {option}\"",
                 std::env::current_exe().unwrap_or_default().display()
-            ),
-            // The X11 key grab is fixed.
-            #[cfg(target_os = "linux")]
-            _ if crate::x11::is_session() => "Ctrl+Alt+D".to_owned(),
-            _ => HOTKEY_HINT.to_owned(),
+            )
+        } else if desktop_binds_shortcuts() {
+            format!("{keys} (can be changed in the desktop's keyboard settings)")
+        } else {
+            keys.to_owned()
         }
     }
 
@@ -520,6 +635,41 @@ impl App {
             tracing::error!("Failed to save settings: {err:#}");
         }
     }
+}
+
+/// Whether the shortcuts belong to the desktop (Wayland); on X11 and Windows they are fixed.
+fn desktop_binds_shortcuts() -> bool {
+    #[cfg(target_os = "linux")]
+    return !crate::x11::is_session();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// A control followed by a chip with the licence of what it shows; a click opens it.
+fn licensed<'a>(
+    control: impl Into<Element<'a, Message>>,
+    license: License,
+) -> Element<'a, Message> {
+    let chip = button(text(license.name).size(11))
+        .padding([2, 8])
+        .style(|theme: &Theme, status| {
+            let palette = theme.extended_palette();
+            let color = match status {
+                button::Status::Hovered | button::Status::Pressed => palette.background.strong,
+                _ => palette.background.weak,
+            };
+            button::Style {
+                background: Some(color.color.into()),
+                text_color: color.text,
+                border: border::rounded(10),
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::Open(license.url));
+    row![control.into(), chip]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 fn setting<'a>(label: &'a str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -586,6 +736,13 @@ enum UpdateState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum Tab {
+    Dictation,
+    ReadAloud,
+    General,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Language {
     code: &'static str,
     name: &'static str,
@@ -617,6 +774,16 @@ const LANGUAGES: &[Language] = &[
     Language { code: "uk", name: "Ukrainian" },
     Language { code: "ru", name: "Russian" },
 ];
+
+/// A voice for reading aloud; `None` = the default one of the text's language.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Voice(Option<&'static speech::Voice>);
+
+impl fmt::Display for Voice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.map_or("Automatic", |voice| voice.name))
+    }
+}
 
 /// Input device name; `None` = system default.
 #[derive(Debug, Clone, PartialEq)]

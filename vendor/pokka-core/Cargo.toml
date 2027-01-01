@@ -1,0 +1,38 @@
+# Copy of rust/pokka-core from https://github.com/bgub/pokka at commit
+# 2a3e42b859165804536a8299b20c634f89fbf79a (Apache-2.0, see LICENSE). Vendored because it
+# is not published on crates.io.
+#
+# src/ and data/ are unchanged, except that data/ lacks the script that built it. This
+# manifest is modified: no Metal and WebGPU backends, no warnings. To update, replace src/,
+# data/ and LICENSE and change the commit above.
+[package]
+name = "pokka-core"
+version = "1.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Portable pure-Rust CPU inference engine for Pokka TTS"
+repository = "https://github.com/bgub/pokka"
+publish = false
+
+[features]
+default = ["parallel"]
+parallel = []
+
+[dependencies]
+intone = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+half = "2"
+ndarray = "0.16"
+realfft = "3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+unicode-normalization = "0.1"
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl", "unicode-bool", "perf"] }
+unicode-script = "0.5.9"
+unicode-general-category = "1.1.0"
+
+[lints.rust]
+warnings = "allow"
+
+[lints.clippy]
+all = { level = "allow", priority = -1 }
